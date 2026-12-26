@@ -13,7 +13,7 @@
 | 語言 | 以 C++11 為主（`g++ -std=c++11 -O2`），保留 C 與 Python 單檔 | 沿用 Python 版 |
 | Excel | `rust_xlsxwriter` | 支援公式、條件格式、凍結窗格 |
 | PDG | 簡化版：流向不敏感 def-use + 結構化控制相依，比對標記邊的多重集合 | 完整 PDG 需別名分析與子圖同構，成本過高 |
-| Repo | 使用者自行在 Claude Code 設定遠端 | 本次工作階段的 GitHub 權杖無效，未推送任何東西 |
+| Repo | 使用者自行在 Claude Code 設定遠端 | GitHub public repo |
 
 ## 3. 現況
 
@@ -36,17 +36,13 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 | `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |
 | `src/main.rs`、`src/summary.rs` | 完成 | clap CLI 與 `--json` 摘要 |
 | `.github/` | 完成，release 未實跑 | `ci.yml`（斷言在 `ci/assert.jq`）、`release.yml`、`dependabot.yml`。發佈前需有 `LICENSE`、tag 等於 `v<Cargo 版本>`，且打在 CI 已通過的 commit；執行檔需 glibc 2.39 以上 |
-| `README.md`、`LICENSE` | **未寫** | |
+| `README.md`、`LICENSE`、`SECURITY.md` | 完成 | repo 的私密漏洞回報需由擁有者在設定中開啟 |
 
 「未實際執行過」的意思是：能編譯，但沒有任何一次真的呼叫過，預期會有錯。
 
-## 4. 待辦（建議順序）
-1. `engine.rs` + `main.rs`：對照 `reference/python/codesim/engine.py`。
-2. 以 root 實跑 `samples/`，修正 sandbox / ast / pdg / rules / lint。
-3. `report.rs`：對照 `reference/python/codesim/report.py`，另加 Lint、AST、PDG 欄位與工作表。
-4. 整合測試、`--json` 摘要輸出。
-5. Workflow、README、LICENSE。
-6. 以 `reference/sample_report_python.xlsx` 核對數值。
+## 4. 待辦
+- 以 `reference/sample_report_python.xlsx` 逐項核對數值。
+- `release.yml` 尚未以 tag 實跑。
 
 ## 5. 規格補充
 
@@ -140,7 +136,7 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
 - `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。
 - `--allow-threads` 放行 `clone`，等同也放行 `fork`。
-- aarch64 從未實測：strace 輸出格式、callgrind、`constructor(101)` 標記、objdump 的 opcode 名稱都只在 x86_64 驗證過（且是 Python 版）。
+- aarch64 只在 CI（`ubuntu-24.04-arm`）實跑過。
 - libclang 版本：開發環境為 LLVM 18。運算子符號靠 `clang_tokenize` 取得，巨集內的運算子可能取到 `?`。
 - 沙箱不是 VM 等級的隔離；README 要寫明建議在容器內執行。
 - `samples/submissions/henry.cpp` 是刻意寫的「惡意」測試樣本（連網、寫 /tmp、`system()`），用來驗證沙箱；README 要說明，以免被誤會。
