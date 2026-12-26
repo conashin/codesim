@@ -1,0 +1,52 @@
+{
+  "_說明": "type: ast(clang 語法樹, 最精準) | regex(正規表示式) | syscall(執行期系統呼叫)。action: forbid(出現即違規) | require(少於 min 處即違規)。enabled=false 的規則會被略過。",
+  "rules": [
+    {
+      "id": "R01",
+      "desc": "禁止以下標存取陣列/指標 (arr[i]、i[arr]、巨集包裝的下標皆算)，須改用指標",
+      "type": "ast", "kind": "ARRAY_SUBSCRIPT_EXPR", "action": "forbid", "severity": "error"
+    },
+    {
+      "id": "R02",
+      "desc": "必須使用指標解參考 (*p、*(p+i)) 存取元素",
+      "type": "ast", "kind": "UNARY_OPERATOR", "operator": "*", "action": "require", "min": 1, "severity": "error"
+    },
+    {
+      "id": "R03",
+      "desc": "禁止使用內建排序 (std::sort / qsort / stable_sort)，須自行實作",
+      "type": "ast", "kind": "CALL_EXPR", "spelling_regex": "^(sort|qsort|stable_sort)$", "action": "forbid", "severity": "error"
+    },
+    {
+      "id": "R04",
+      "desc": "禁止 STL 容器的 operator[] (例如 v[i])",
+      "type": "ast", "kind": "CALL_EXPR", "spelling": "operator[]", "action": "forbid", "severity": "warning", "enabled": false
+    },
+    {
+      "id": "R05",
+      "desc": "禁止 goto",
+      "type": "ast", "kind": "GOTO_STMT", "action": "forbid", "severity": "error"
+    },
+    {
+      "id": "R06",
+      "desc": "必須使用遞迴 (範例規則，預設關閉)",
+      "type": "ast", "kind": "RECURSION", "action": "require", "min": 1, "severity": "error", "enabled": false
+    },
+    {
+      "id": "R07",
+      "desc": "不建議使用 #include <bits/stdc++.h>",
+      "type": "regex", "on": "raw", "pattern": "#\\s*include\\s*<bits/stdc\\+\\+\\.h>", "action": "forbid", "severity": "warning"
+    },
+    {
+      "id": "R08",
+      "desc": "禁止呼叫 system()/exec 系列函式",
+      "type": "regex", "on": "clean", "pattern": "\\b(?:system|popen|execl|execlp|execv|execvp|fork)\\s*\\(", "action": "forbid", "severity": "error"
+    },
+    {
+      "id": "R09",
+      "desc": "執行期禁止開檔寫入 (只能用 stdout)",
+      "type": "syscall", "token_regex": "^(open|openat|creat):", "args_regex": "O_WRONLY|O_RDWR|O_CREAT",
+      "action": "forbid", "severity": "error", "langs": ["cpp", "c", "python"]
+    }
+  ],
+  "feature_regex": {}
+}

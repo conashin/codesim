@@ -1,0 +1,725 @@
+//! Pipeline: discover -> static profiles -> sandbox build -> lint -> AST / PDG -> (run / trace /
+//! profile) -> rules -> pairwise similarity and verdicts.
+use crate::ast::{self, AstFeatures, Tree};
+use crate::astworker;
+use crate::binsim::{asm_similarity, opcode_grams, parse_objdump, OBJDUMP};
+use crate::lang::{discover, discover_tests, normalize_output, Lang, Submission, TestCase};
+use crate::lint::{self, Diag, LintTools};
+use crate::pdg::{self, PdgFeatures};
+use crate::profile::parse_callgrind;
+use crate::rules::{check_static, check_syscalls, load_rules, Rule, RuleResult, StaticInput};
+use crate::sandbox::{Build, Limits, Sandbox, SandboxInfo};
+use crate::static_sim::{build_profile, cohort_idf, default_features, static_similarity, Region, StaticProfile};
+use crate::trace::{self, BehaviourProfile, Event};
+use crate::util::{count_map, fnv, weighted_jaccard};
+use anyhow::{bail, ensure, Context, Result};
+use rayon::prelude::*;
+use regex::Regex;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Default weights (to be mirrored in the Excel '設定' sheet). Not validated on labelled data.
+pub const STATIC_W: &[(&str, f64)] = &[
+    ("text", 0.05),
+    ("token_ngram", 0.10),
+    ("winnow", 0.15),
+    ("gst", 0.20),
+    ("feature", 0.05),
+    ("asm", 0.15),
+    ("ast_path", 0.10),
+    ("ast_subtree", 0.05),
+    ("pdg", 0.15),
+];
+pub const DYN_W: &[(&str, f64)] = &[
+    ("sys_ngram", 0.15),
+    ("sys_hist", 0.10),
+    ("sys_seq", 0.15),
+    ("io_equiv", 0.10),
+    ("quirk", 0.20),
+    ("api", 0.15),
+    ("ir", 0.15),
+];
+pub const W_STATIC: f64 = 0.65;
+pub const W_DYNAMIC: f64 = 0.35;
+pub const T_HIGH: f64 = 0.80;
+pub const T_MID: f64 = 0.60;
+pub const T_SW_HIGH: f64 = 0.50;
+pub const T_SW_REVIEW: f64 = 0.30;
+pub const T_Z: f64 = 2.0;
+
+pub struct Options {
+    pub submissions: PathBuf,
+    pub tests: Option<PathBuf>,
+    pub rules: Option<PathBuf>,
+    pub limits: Limits,
+    pub jobs: usize,
+    pub mutate: usize,
+    pub valgrind: bool,
+    pub lint: bool,
+    pub static_only: bool,
+    pub allow_threads: bool,
+    pub allow_unprivileged: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    High,
+    Review,
+    Normal,
+}
+
+impl Verdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Verdict::High => "高度可疑",
+            Verdict::Review => "需人工複查",
+            Verdict::Normal => "正常",
+        }
+    }
+}
+
+pub struct RunRecord {
+    pub sub: String,
+    pub test: String,
+    /// true for generated input mutations
+    pub mutant: bool,
+    pub status: &'static str,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub wall_ms: f64,
+    pub raw_count: usize,
+    pub core_count: usize,
+    pub distinct: usize,
+    pub stdout_hash: u64,
+    pub top_tokens: String,
+    pub blocked: Vec<Event>,
+    pub file_writes: Vec<String>,
+    pub stderr_tail: String,
+    pub cut_mode: &'static str,
+}
+
+pub struct SubResult {
+    pub sub: Submission,
+    pub build_ok: bool,
+    pub build_log: String,
+    pub profile: StaticProfile,
+    /// None for Python, without libclang, or when no function definition could be parsed
+    pub ast: Option<AstFeatures>,
+    pub ast_errors: Vec<String>,
+    pub pdg: Option<PdgFeatures>,
+    /// None when lint did not run for this submission
+    pub diags: Option<Vec<Diag>>,
+    pub opcode_count: Option<usize>,
+    /// opcode 5-grams of the -O2 build
+    pub opcode_grams: Option<HashSet<u64>>,
+    pub behaviour: BehaviourProfile,
+}
+
+pub struct PairResult {
+    pub a: String,
+    pub b: String,
+    pub lang_a: Lang,
+    pub lang_b: Lang,
+    /// only the metrics that could be measured
+    pub stat: BTreeMap<&'static str, f64>,
+    /// empty when there is no behaviour score
+    pub dynamic: BTreeMap<&'static str, f64>,
+    // the three below are information only, never scored
+    pub winnow_contain: f64,
+    pub shared_wrong: Option<usize>,
+    pub rare_literals: Vec<String>,
+    pub rare_lint: Vec<String>,
+    pub regions: Vec<Region>,
+    pub notes: Vec<String>,
+    pub static_score: f64,
+    pub dynamic_score: Option<f64>,
+    pub overall: f64,
+    pub static_z: f64,
+    pub verdict: Verdict,
+}
+
+pub struct Analysis {
+    pub subs: Vec<SubResult>,
+    pub tests: Vec<TestCase>,
+    pub mutants: Vec<TestCase>,
+    pub profile_test: Option<String>,
+    pub runs: Vec<RunRecord>,
+    pub rules: Vec<Rule>,
+    pub rule_results: Vec<RuleResult>,
+    pub pairs: Vec<PairResult>,
+    pub sandbox: SandboxInfo,
+    /// Err holds why libclang could not be loaded
+    pub libclang: Result<(), String>,
+    pub lint_tools: Option<String>,
+    pub limits: Limits,
+    /// (name, regex) as configured, without the added `(?m)` flag
+    pub feature_rules: Vec<(String, String)>,
+    pub static_only: bool,
+    pub started_unix: u64,
+    pub elapsed_sec: f64,
+}
+
+/// Weighted mean over the metrics present in `values`; None when nothing is present.
+pub fn weighted_score(values: &BTreeMap<&'static str, f64>, weights: &[(&str, f64)]) -> Option<f64> {
+    let (mut sum, mut total) = (0.0, 0.0);
+    for (key, w) in weights {
+        if let Some(v) = values.get(key) {
+            sum += v * w;
+            total += w;
+        }
+    }
+    (total > 0.0).then(|| sum / total)
+}
+
+pub fn overall_score(static_score: f64, dynamic_score: Option<f64>) -> f64 {
+    match dynamic_score {
+        Some(d) => (static_score * W_STATIC + d * W_DYNAMIC) / (W_STATIC + W_DYNAMIC),
+        None => static_score,
+    }
+}
+
+pub fn verdict(overall: f64, static_score: f64, static_z: f64, shared_wrong: usize) -> Verdict {
+    if overall >= T_HIGH || (static_score >= T_SW_HIGH && shared_wrong > 0) {
+        Verdict::High
+    } else if overall >= T_MID || static_z >= T_Z || (shared_wrong > 0 && static_score >= T_SW_REVIEW) {
+        Verdict::Review
+    } else {
+        Verdict::Normal
+    }
+}
+
+/// z-scores with the sample standard deviation (Excel STDEV); all zero when it is undefined or zero.
+pub fn z_scores(values: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let mean = values.iter().sum::<f64>() / n as f64;
+    let sd = (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt();
+    values.iter().map(|v| if sd > 1e-12 { (v - mean) / sd } else { 0.0 }).collect()
+}
+
+/// Problem-independent mutations of the given inputs: copies tend to share the exact same quirks
+/// (crash / partial output / garbage) on malformed input, independent solutions rarely do.
+/// `inputs` are (test name, bytes); returns (mutant name, bytes).
+pub fn make_mutants(inputs: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    fn join(parts: &[&[u8]]) -> Vec<u8> {
+        let mut v = parts.join(&b' ');
+        v.push(b'\n');
+        v
+    }
+    fn flip(x: &[u8]) -> Vec<u8> {
+        let digits = |d: &[u8]| !d.is_empty() && d.iter().all(u8::is_ascii_digit);
+        match x.strip_prefix(b"-") {
+            Some(rest) if digits(rest) => rest.to_vec(),
+            _ if digits(x) => [b"-".as_slice(), x].concat(),
+            _ => x.to_vec(),
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    if !inputs.is_empty() {
+        out.push(("空輸入".to_string(), Vec::new()));
+        seen.insert(Vec::new());
+    }
+    for (name, raw) in inputs {
+        let toks: Vec<&[u8]> = raw.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty()).collect();
+        let Some((&first, rest)) = toks.split_first() else { continue };
+        let mut variants = vec![("截半", join(&toks[..(toks.len() / 2).max(1)]))];
+        if let Some(n0) = std::str::from_utf8(first).ok().and_then(|s| s.parse::<i64>().ok()) {
+            let bigger = n0.saturating_add(3).to_string();
+            variants.push(("首數+3", join(&[&[bigger.as_bytes()], rest].concat())));
+            variants.push(("首數=0", join(&[&[b"0".as_slice()], rest].concat())));
+        }
+        let flipped: Vec<Vec<u8>> = rest.iter().map(|x| flip(x)).collect();
+        let mut f: Vec<&[u8]> = vec![first];
+        f.extend(flipped.iter().map(Vec::as_slice));
+        variants.push(("正負反轉", join(&f)));
+        variants.push(("夾雜字元", join(&[&[first, b"x".as_slice()], rest].concat())));
+        for (label, data) in variants {
+            if data != *raw && seen.insert(data.clone()) {
+                out.push((format!("{name}~{label}"), data));
+            }
+        }
+    }
+    out
+}
+
+fn feature_regexes(overrides: Vec<(String, String)>) -> Result<Vec<(String, Regex)>> {
+    let mut feats = default_features();
+    for (name, pat) in overrides {
+        match feats.iter_mut().find(|f| f.0 == name) {
+            Some(f) => f.1 = pat,
+            None => feats.push((name, pat)),
+        }
+    }
+    feats
+        .into_iter()
+        .map(|(n, p)| {
+            let re = Regex::new(&format!("(?m){p}")).with_context(|| format!("feature_regex {n}: 無效的 regex {p}"))?;
+            Ok((n, re))
+        })
+        .collect()
+}
+
+struct Built {
+    build: Build,
+    grams: Option<HashSet<u64>>,
+    opcode_count: Option<usize>,
+}
+
+fn build_one(sb: &Sandbox, sub: &Submission) -> Result<Built> {
+    let build = sb.build(sub).with_context(|| format!("建置 {} 時發生錯誤", sub.name))?;
+    let mut funcs = None;
+    if build.ok && sub.lang != Lang::Python {
+        let mut cmd = OBJDUMP.to_vec();
+        cmd.push(&build.exe);
+        let (rc, out) = sb.run_tool(&cmd, &build.dir, 60.0);
+        if rc == Some(0) {
+            funcs = Some(parse_objdump(&out));
+        }
+    }
+    Ok(Built {
+        grams: funcs.as_ref().map(|f| opcode_grams(f, 5)),
+        opcode_count: funcs.as_ref().map(|f| f.iter().map(Vec::len).sum()),
+        build,
+    })
+}
+
+/// One sandboxed libclang process per submission, started one after another from the main thread.
+/// Err holds why a submission has no tree.
+fn parse_trees(
+    parser: &mut Result<astworker::Parser>,
+    subs: &[Submission],
+    built: &[Built],
+) -> Vec<Result<Tree, String>> {
+    subs.iter()
+        .zip(built)
+        .map(|(s, b)| match parser {
+            _ if s.lang == Lang::Python => Err("Python 不做 AST 分析".to_string()),
+            Err(e) => Err(format!("無法載入 libclang: {e:#}")),
+            Ok(p) => p.parse(s.lang, &b.build).map_err(|e| format!("{e:#}")),
+        })
+        .collect()
+}
+
+struct Dynamic {
+    behaviour: Vec<BehaviourProfile>,
+    events: Vec<Vec<(String, Vec<Event>)>>,
+    runs: Vec<RunRecord>,
+    mutants: Vec<TestCase>,
+    profile_test: Option<String>,
+}
+
+fn run_dynamic(
+    sb: &Sandbox,
+    pool: &rayon::ThreadPool,
+    opts: &Options,
+    subs: &[Submission],
+    built: &[Built],
+    tests: &[TestCase],
+    log: &dyn Fn(String),
+) -> Result<Dynamic> {
+    let mut inputs = Vec::new();
+    for t in tests.iter().filter(|t| t.input.is_some()).take(opts.mutate) {
+        let path = t.input.as_ref().context("測資缺少輸入檔")?;
+        let data = std::fs::read(path).with_context(|| format!("讀不到測資 {}", path.display()))?;
+        inputs.push((t.name.clone(), data));
+    }
+    let mut mutants = Vec::new();
+    for (i, (name, data)) in make_mutants(&inputs).into_iter().enumerate() {
+        let input = if data.is_empty() { None } else { Some(sb.write_input(&format!("m{i}.in"), &data)?) };
+        mutants.push(TestCase { name, input, expected: None });
+    }
+
+    let mut baselines: HashMap<Lang, Vec<String>> = HashMap::new();
+    for lang in subs.iter().map(|s| s.lang).collect::<std::collections::BTreeSet<_>>() {
+        let b = sb.build_baseline(lang)?;
+        let toks = if b.ok {
+            let r = sb.run(&b, lang, None, &format!("baseline_{}", lang.name()))?;
+            trace::tokens_of(&trace::parse_trace(r.trace.as_deref()))
+        } else {
+            Vec::new()
+        };
+        baselines.insert(lang, toks);
+    }
+
+    let cases: Vec<(&TestCase, bool)> =
+        tests.iter().map(|t| (t, false)).chain(mutants.iter().map(|t| (t, true))).collect();
+    let jobs: Vec<(usize, &TestCase, bool)> = (0..subs.len())
+        .filter(|&i| built[i].build.ok)
+        .flat_map(|i| cases.iter().map(move |&(t, m)| (i, t, m)))
+        .collect();
+    // par_iter keeps the input order, so runs stay sorted by (submission, test)
+    let outcomes = pool.install(|| {
+        jobs.par_iter()
+            .map(|&(i, t, m)| {
+                let tag = format!("{}_{}", subs[i].name, t.name);
+                let res = sb.run(&built[i].build, subs[i].lang, t.input.as_deref(), &tag)?;
+                let tr = trace::parse_trace(res.trace.as_deref());
+                Ok((i, t, m, res, tr))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    let mut behaviour: Vec<BehaviourProfile> =
+        built.iter().map(|b| BehaviourProfile { ok: b.build.ok, ..Default::default() }).collect();
+    let mut events: Vec<Vec<(String, Vec<Event>)>> = vec![Vec::new(); subs.len()];
+    let mut runs = Vec::new();
+    for (i, t, mutant, res, tr) in outcomes {
+        let bp = &mut behaviour[i];
+        let raw_count = tr.events.len();
+        let empty = Vec::new();
+        let (core, cut_mode) = trace::core_tokens(&tr, baselines.get(&subs[i].lang).unwrap_or(&empty));
+        let comp = trace::compress(&core);
+        let counts = count_map(core.iter().cloned());
+        for (k, v) in &counts {
+            *bp.hist.entry(k.clone()).or_insert(0.0) += v;
+        }
+        bp.grams.extend(trace::ngrams(&comp, 3));
+        bp.comp.insert(t.name.clone(), comp);
+
+        let signal = res.signal.clone();
+        let crashed = res.timed_out || signal.is_some() || res.exit_code.unwrap_or(0) != 0;
+        let out = normalize_output(&res.stdout);
+        let status = if res.timed_out || matches!(signal.as_deref(), Some("SIGXCPU" | "SIGKILL")) {
+            "TLE"
+        } else if crashed {
+            "RE"
+        } else {
+            match &t.expected {
+                None => "OK",
+                Some(e) if out == normalize_output(e) => "AC",
+                Some(_) => "WA",
+            }
+        };
+        let hash = fnv([&out]);
+        if mutant {
+            bp.mut_class.insert(t.name.clone(), (status.into(), signal.unwrap_or_default(), hash));
+        } else {
+            bp.correct.insert(t.name.clone(), t.expected.as_ref().map(|_| status == "AC"));
+            bp.outputs.insert(t.name.clone(), (!crashed).then_some(out));
+        }
+
+        let mut top: Vec<(&String, &f64)> = counts.iter().collect();
+        top.sort_by(|a, b| b.1.total_cmp(a.1).then(a.0.cmp(b.0)));
+        runs.push(RunRecord {
+            sub: subs[i].name.clone(),
+            test: t.name.clone(),
+            mutant,
+            status,
+            exit_code: res.exit_code,
+            signal: res.signal,
+            wall_ms: res.wall_ms,
+            raw_count,
+            core_count: core.len(),
+            distinct: counts.len(),
+            stdout_hash: hash,
+            top_tokens: top.iter().take(5).map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "),
+            blocked: tr.violations.iter().map(|&e| tr.events[e].clone()).collect(),
+            file_writes: tr.file_writes,
+            stderr_tail: res.stderr_tail,
+            cut_mode,
+        });
+        events[i].push((t.name.clone(), tr.events));
+    }
+
+    // callgrind profile on the largest original test
+    let mut profile_test = None;
+    if opts.valgrind {
+        let size = |t: &&TestCase| t.input.as_ref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len());
+        let largest = tests.iter().filter(|t| t.input.is_some()).max_by_key(size).or_else(|| tests.first());
+        if let Some(t) = largest {
+            profile_test = Some(t.name.clone());
+            let profiles = pool.install(|| {
+                (0..subs.len())
+                    .into_par_iter()
+                    .filter(|&i| built[i].build.ok)
+                    .map(|i| {
+                        let cg = sb.profile(&built[i].build, subs[i].lang, t.input.as_deref(), &subs[i].name)?;
+                        Ok((i, cg.map(|p| parse_callgrind(&p))))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let (total, ok) = (profiles.len(), profiles.iter().filter(|p| p.1.as_ref().is_some_and(|c| c.ok)).count());
+            log(format!("      callgrind 剖析 (測資 {}): {ok}/{total} 份成功", t.name));
+            for (i, cg) in profiles {
+                behaviour[i].cg = cg;
+            }
+        }
+    }
+    Ok(Dynamic { behaviour, events, runs, mutants, profile_test })
+}
+
+fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<PairResult> {
+    let idf = cohort_idf(subs.iter().map(|s| &s.profile));
+    let literal_df = count_map(subs.iter().flat_map(|s| s.profile.literals.iter().cloned()));
+    let checks: Vec<HashSet<&str>> =
+        subs.iter().map(|s| s.diags.iter().flatten().map(|d| d.check.as_str()).collect()).collect();
+    let check_df = count_map(checks.iter().flat_map(|c| c.iter().copied()));
+    let mut pairs = Vec::new();
+    for i in 0..subs.len() {
+        for j in i + 1..subs.len() {
+            let (a, b) = (&subs[i], &subs[j]);
+            let s = static_similarity(&a.profile, &b.profile, &idf);
+            let mut stat: BTreeMap<&'static str, f64> = BTreeMap::from([
+                ("text", s.text),
+                ("token_ngram", s.token_ngram),
+                ("winnow", s.winnow),
+                ("gst", s.gst),
+                ("feature", s.feature),
+            ]);
+            if let (Some(x), Some(y)) = (&a.ast, &b.ast) {
+                stat.insert("ast_path", weighted_jaccard(&x.paths, &y.paths));
+                stat.insert("ast_subtree", weighted_jaccard(&x.subtrees, &y.subtrees));
+            }
+            if let (Some(x), Some(y)) = (&a.pdg, &b.pdg) {
+                stat.insert("pdg", weighted_jaccard(&x.edges, &y.edges));
+            }
+            if let Some(v) = asm_similarity(a.opcode_grams.as_ref(), b.opcode_grams.as_ref()) {
+                stat.insert("asm", v);
+            }
+            let d = trace::dynamic_similarity(&a.behaviour, &b.behaviour, tests, mutants);
+            let mut rare_literals: Vec<String> = a
+                .profile
+                .literals
+                .intersection(&b.profile.literals)
+                .filter(|l| literal_df.get(*l) == Some(&2.0))
+                .cloned()
+                .collect();
+            rare_literals.sort();
+            let mut rare_lint: Vec<String> = checks[i]
+                .intersection(&checks[j])
+                .filter(|c| check_df.get(*c) == Some(&2.0))
+                .map(|c| c.to_string())
+                .collect();
+            rare_lint.sort();
+            let mut notes = Vec::new();
+            if a.sub.lang != b.sub.lang {
+                notes.push(format!("跨語言 ({}/{})：靜態分數僅供參考", a.sub.lang.name(), b.sub.lang.name()));
+            }
+            if !(a.build_ok && b.build_ok) {
+                notes.push("至少一方編譯失敗，無行為分數".into());
+            }
+            pairs.push(PairResult {
+                a: a.sub.name.clone(),
+                b: b.sub.name.clone(),
+                lang_a: a.sub.lang,
+                lang_b: b.sub.lang,
+                stat,
+                dynamic: d.as_ref().map(|d| d.metrics.clone()).unwrap_or_default(),
+                winnow_contain: s.winnow_contain,
+                shared_wrong: d.map(|d| d.shared_wrong),
+                rare_literals,
+                rare_lint,
+                regions: s.regions,
+                notes,
+                static_score: 0.0,
+                dynamic_score: None,
+                overall: 0.0,
+                static_z: 0.0,
+                verdict: Verdict::Normal,
+            });
+        }
+    }
+    pairs
+}
+
+fn score(pairs: &mut [PairResult]) {
+    for p in pairs.iter_mut() {
+        p.static_score = weighted_score(&p.stat, STATIC_W).unwrap_or(0.0);
+        p.dynamic_score = weighted_score(&p.dynamic, DYN_W);
+        p.overall = overall_score(p.static_score, p.dynamic_score);
+    }
+    let z = z_scores(&pairs.iter().map(|p| p.static_score).collect::<Vec<_>>());
+    for (p, z) in pairs.iter_mut().zip(z) {
+        p.static_z = z;
+        p.verdict = verdict(p.overall, p.static_score, z, p.shared_wrong.unwrap_or(0));
+    }
+    pairs.sort_by(|a, b| b.overall.total_cmp(&a.overall));
+}
+
+pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
+    let t0 = Instant::now();
+    let started_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let subs = discover(&opts.submissions).with_context(|| format!("探索提交失敗：{}", opts.submissions.display()))?;
+    if subs.len() < 2 {
+        bail!("至少需要 2 份提交才能比對");
+    }
+    let tests = if opts.static_only { Vec::new() } else { discover_tests(opts.tests.as_deref())? };
+    let (rules, feat_override) = load_rules(opts.rules.as_deref())?;
+    let features = feature_regexes(feat_override)?;
+    log(format!("[1/6] {} 份提交、{} 組測資、{} 條規則", subs.len(), tests.len(), rules.len()));
+
+    let sb = Sandbox::new(opts.limits.clone(), opts.allow_threads)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs.max(1)).build()?;
+    log(format!("[2/6] 沙箱: strace={} namespace={} 降權={}", sb.info.strace, sb.info.namespaces, sb.info.privdrop));
+    for note in &sb.info.notes {
+        log(format!("      注意：{note}"));
+    }
+    // fail closed: without privilege drop an `#include` reads whatever the caller can read
+    ensure!(
+        sb.info.privdrop || opts.allow_unprivileged,
+        "無法降權執行（需以 root 啟動，且系統有 nobody 與 setpriv），提交可讀取執行者能讀的任何檔案。\n\
+         請改以 root 執行；若確定所有提交都可信任，加上 --allow-unprivileged"
+    );
+
+    let built = pool.install(|| subs.par_iter().map(|s| build_one(&sb, s)).collect::<Result<Vec<_>>>())?;
+    let n_ok = built.iter().filter(|b| b.build.ok).count();
+    log(format!("[3/6] 編譯: {n_ok}/{} 成功", subs.len()));
+
+    let lint_tools = opts.lint.then(LintTools::detect);
+    let diags: Vec<Option<Vec<Diag>>> = pool.install(|| {
+        subs.par_iter()
+            .zip(&built)
+            .map(|(s, b)| {
+                lint_tools.as_ref().filter(|_| s.lang != Lang::Python).map(|t| lint::run(&sb, &b.build, s.lang, t))
+            })
+            .collect()
+    });
+
+    let mut parser = astworker::Parser::new(&sb);
+    let libclang = parser.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
+    if let Err(e) = &libclang {
+        log(format!("      注意：無法載入 libclang（{e}），AST 規則、AST 與 PDG 相似度無法分析"));
+    }
+    let trees = parse_trees(&mut parser, &subs, &built);
+    for (s, t) in subs.iter().zip(&trees) {
+        if let (Err(e), Lang::Cpp | Lang::C, Ok(())) = (t, s.lang, &libclang) {
+            log(format!("      注意：{} 的 AST 無法分析：{e}", s.name));
+        }
+    }
+    log(format!("[4/6] lint 與 AST: 解析 {} 份", trees.iter().filter(|t| t.is_ok()).count()));
+
+    let dynamic = if opts.static_only {
+        log("[5/6] --static-only：不執行受測程式".into());
+        Dynamic {
+            behaviour: vec![BehaviourProfile::default(); subs.len()],
+            events: vec![Vec::new(); subs.len()],
+            runs: Vec::new(),
+            mutants: Vec::new(),
+            profile_test: None,
+        }
+    } else {
+        let d = run_dynamic(&sb, &pool, opts, &subs, &built, &tests, log)?;
+        let blocked: usize = d.runs.iter().map(|r| r.blocked.len()).sum();
+        log(format!("[5/6] 沙箱執行 {} 次，攔截 {blocked} 次危險 syscall", d.runs.len()));
+        d
+    };
+
+    let mut rule_results = Vec::new();
+    for (i, s) in subs.iter().enumerate() {
+        let files: Vec<PathBuf> = s.headers.iter().chain(&s.sources).cloned().collect();
+        let input = StaticInput {
+            sub: &s.name,
+            lang: s.lang,
+            files: &files,
+            tree: trees[i].as_ref().ok(),
+            ast_unavailable: trees[i].as_ref().err().map_or("", String::as_str),
+            diags: diags[i].as_deref(),
+        };
+        rule_results.extend(check_static(&input, &rules)?);
+        let traces = (!opts.static_only && built[i].build.ok).then_some(dynamic.events[i].as_slice());
+        rule_results.extend(check_syscalls(&s.name, traces, &rules)?);
+    }
+
+    let results: Vec<SubResult> = subs
+        .into_iter()
+        .zip(built)
+        .zip(trees)
+        .zip(diags)
+        .zip(dynamic.behaviour)
+        .map(|((((sub, built), tree), diags), behaviour)| {
+            let profile = build_profile(sub.lang, &sub.read_all(), &features);
+            let tree = tree.ok();
+            let ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
+            let pdg = tree.as_ref().map(pdg::features).filter(|f| f.n_nodes > 0);
+            SubResult {
+                build_ok: built.build.ok,
+                build_log: built.build.log,
+                opcode_count: built.opcode_count,
+                opcode_grams: built.grams,
+                ast_errors: tree.map(|t| t.errors).unwrap_or_default(),
+                sub,
+                profile,
+                ast,
+                pdg,
+                diags,
+                behaviour,
+            }
+        })
+        .collect();
+
+    let test_names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
+    let mutant_names: Vec<String> = dynamic.mutants.iter().map(|t| t.name.clone()).collect();
+    let mut pairs = pairwise(&results, &test_names, &mutant_names);
+    score(&mut pairs);
+    log(format!("[6/6] 完成 {} 組配對比對", pairs.len()));
+
+    Ok(Analysis {
+        subs: results,
+        tests,
+        mutants: dynamic.mutants,
+        profile_test: dynamic.profile_test,
+        runs: dynamic.runs,
+        rules,
+        rule_results,
+        pairs,
+        sandbox: sb.info.clone(),
+        libclang,
+        lint_tools: lint_tools.map(|t| t.describe()),
+        limits: opts.limits.clone(),
+        feature_rules: features.into_iter().map(|(n, re)| (n, re.as_str().trim_start_matches("(?m)").into())).collect(),
+        static_only: opts.static_only,
+        started_unix,
+        elapsed_sec: t0.elapsed().as_secs_f64(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_skip_missing_metrics() {
+        let v = BTreeMap::from([("text", 1.0), ("gst", 0.0)]);
+        assert!((weighted_score(&v, STATIC_W).unwrap() - 0.05 / 0.25).abs() < 1e-9);
+        assert_eq!(weighted_score(&BTreeMap::new(), DYN_W), None);
+        assert_eq!(overall_score(0.4, None), 0.4);
+        assert!((overall_score(0.4, Some(1.0)) - 0.61).abs() < 1e-9);
+        for w in [STATIC_W, DYN_W] {
+            assert!((w.iter().map(|x| x.1).sum::<f64>() - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn verdict_thresholds() {
+        assert_eq!(verdict(0.80, 0.0, 0.0, 0), Verdict::High);
+        assert_eq!(verdict(0.55, 0.50, 0.0, 1), Verdict::High);
+        assert_eq!(verdict(0.60, 0.0, 0.0, 0), Verdict::Review);
+        assert_eq!(verdict(0.10, 0.0, 2.0, 0), Verdict::Review);
+        assert_eq!(verdict(0.40, 0.30, 0.0, 1), Verdict::Review);
+        assert_eq!(verdict(0.40, 0.30, 0.0, 0), Verdict::Normal);
+    }
+
+    #[test]
+    fn z_scores_use_sample_stdev() {
+        assert_eq!(z_scores(&[1.0, 2.0, 3.0]), vec![-1.0, 0.0, 1.0]);
+        assert_eq!(z_scores(&[0.5, 0.5]), vec![0.0, 0.0]);
+        assert_eq!(z_scores(&[0.5]), vec![0.0]);
+    }
+
+    #[test]
+    fn mutants_of_numeric_input() {
+        let m = make_mutants(&[("01".into(), b"2\n5 -7\n".to_vec())]);
+        let get = |n: &str| m.iter().find(|x| x.0 == n).map(|x| x.1.clone());
+        assert_eq!(get("空輸入"), Some(vec![]));
+        assert_eq!(get("01~截半"), Some(b"2\n".to_vec()));
+        assert_eq!(get("01~首數+3"), Some(b"5 5 -7\n".to_vec()));
+        assert_eq!(get("01~首數=0"), Some(b"0 5 -7\n".to_vec()));
+        assert_eq!(get("01~正負反轉"), Some(b"2 -5 7\n".to_vec()));
+        assert_eq!(get("01~夾雜字元"), Some(b"2 x 5 -7\n".to_vec()));
+        assert!(make_mutants(&[]).is_empty());
+    }
+}

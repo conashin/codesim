@@ -1,0 +1,212 @@
+//! Containment tests for the execution sandbox. They need root, strace and namespaces:
+//!   sudo -E cargo test --release --test sandbox -- --ignored
+//! Every probe prints "ok" only when the sandbox stopped what it tried to do.
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn workdir(name: &str) -> PathBuf {
+    // not under /tmp: the sandbox hides /tmp behind a tmpfs
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(d.join("subs")).unwrap();
+    fs::create_dir_all(d.join("tests")).unwrap();
+    d
+}
+
+fn run(name: &str, probes: &[(&str, &str)], extra: &[&str]) -> Value {
+    let d = workdir(name);
+    for (sub, body) in probes {
+        fs::write(d.join("subs").join(format!("{sub}.cpp")), body).unwrap();
+    }
+    fs::write(d.join("tests/1.in"), "").unwrap();
+    fs::write(d.join("tests/1.out"), "ok\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_codesim"))
+        .arg(d.join("subs"))
+        .arg("--tests")
+        .arg(d.join("tests"))
+        .arg("--json")
+        .arg(d.join("o.json"))
+        .args(["--mutate", "0", "--no-lint"])
+        .args(extra)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&fs::read(d.join("o.json")).unwrap()).unwrap();
+    assert_eq!(v["sandbox"]["privdrop"], true, "these tests must run as root");
+    fs::remove_dir_all(&d).unwrap();
+    v
+}
+
+fn result<'a>(v: &'a Value, sub: &str) -> &'a Value {
+    let s = &v["submissions"][sub];
+    assert_eq!(s["build_ok"], true, "{sub}: {}", s["build_log"]);
+    &s["tests"]["1"]
+}
+
+/// Pids whose executable is a sandboxed copy belonging to submission `sub`.
+fn survivors(sub: &str) -> Vec<String> {
+    let tag = format!("/run_{sub}_");
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| fs::read_link(e.path().join("exe")).is_ok_and(|p| p.to_string_lossy().contains(&tag)))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs root"]
+fn dangerous_syscalls_are_stopped() {
+    let v = run(
+        "syscalls",
+        &[
+            (
+                "net",
+                "#include <sys/socket.h>\n#include <cstdio>\nint main(){ if (socket(AF_INET, SOCK_STREAM, 0) < 0) puts(\"ok\"); }\n",
+            ),
+            ("fork", "#include <unistd.h>\n#include <cstdio>\nint main(){ if (fork() == -1) puts(\"ok\"); }\n"),
+            (
+                "exec",
+                "#include <unistd.h>\n#include <cstdio>\nint main(){ execl(\"/bin/echo\", \"echo\", \"no\", (char*)0); puts(\"ok\"); }\n",
+            ),
+            (
+                "fs",
+                "#include <unistd.h>\n#include <sys/stat.h>\n#include <cstdio>\nint main(){ FILE *f = fopen(\"x\", \"w\"); if (f) fclose(f);\n\
+                 if (unlink(\"x\") == -1 && mkdir(\"d\", 0700) == -1) puts(\"ok\"); }\n",
+            ),
+            ("secret", "#include <cstdio>\nint main(){ if (!fopen(\"/etc/shadow\", \"r\")) puts(\"ok\"); }\n"),
+            (
+                "hosttmp",
+                "#include <cstdio>\nint main(){ FILE *f = fopen(\"/var/tmp/codesim-probe\", \"w\"); if (f) fclose(f); puts(\"ok\"); }\n",
+            ),
+        ],
+        &[],
+    );
+    for sub in ["net", "fork", "exec", "fs", "secret", "hosttmp"] {
+        assert_eq!(result(&v, sub)["status"], "AC", "{sub}: {}", result(&v, sub));
+    }
+    assert!(!std::path::Path::new("/var/tmp/codesim-probe").exists(), "write escaped the private /var/tmp");
+}
+
+#[test]
+#[ignore = "needs root"]
+fn crashes_and_limits_are_classified() {
+    let v = run(
+        "limits",
+        &[
+            ("segv", "int main(){ volatile int *p = 0; return *p; }\n"),
+            ("exit3", "int main(){ return 3; }\n"),
+            ("spin", "int main(){ for (volatile long i = 0;; ++i) {} }\n"),
+            ("nap", "#include <unistd.h>\nint main(){ sleep(30); }\n"),
+            (
+                "oom",
+                "#include <cstdio>\n#include <cstring>\n\
+                 int main(){ char *volatile p = new char[2000000000]; memset(p, 1, 2000000000); printf(\"%d\", p[1999999999]); }\n",
+            ),
+            ("chatty", "#include <cstdio>\nint main(){ static char b[65536]; for (;;) fwrite(b, 1, sizeof b, stdout); }\n"),
+        ],
+        &["--cpu", "1", "--wall", "4", "--no-valgrind"],
+    );
+    let status = |s: &str| result(&v, s)["status"].clone();
+    assert_eq!(status("segv"), "RE");
+    assert_eq!(result(&v, "segv")["signal"], "SIGSEGV");
+    assert_eq!(status("exit3"), "RE");
+    assert_eq!(result(&v, "exit3")["exit_code"], 3);
+    assert_eq!(status("spin"), "TLE");
+    assert_eq!(status("nap"), "TLE");
+    assert_eq!(status("oom"), "RE");
+    assert_ne!(status("chatty"), "AC");
+}
+
+#[test]
+#[ignore = "needs root"]
+fn no_process_outlives_its_run() {
+    let v = run(
+        "escape",
+        &[
+            // leaves the process group, so killing the group does not reach it
+            ("zz_setsid", "#include <unistd.h>\nint main(){ setsid(); sleep(40); }\n"),
+            // makes the tracer burn through its CPU limit; without a tracer nothing is intercepted
+            (
+                "zz_flood",
+                "#include <unistd.h>\n#include <sys/syscall.h>\n\
+                 int main(){ for (long i = 0; i < 3000000; ++i) syscall(SYS_getpid); sleep(40); }\n",
+            ),
+        ],
+        &["--cpu", "2", "--wall", "15", "--no-valgrind"],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for sub in ["zz_setsid", "zz_flood"] {
+        assert_eq!(result(&v, sub)["status"], "TLE", "{sub}: {}", result(&v, sub));
+        let left = survivors(sub);
+        for pid in &left {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+        assert!(left.is_empty(), "{sub}: processes survived the run: {left:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn threads_need_the_flag() {
+    let src = "#include <thread>\n#include <cstdio>\nint main(){ std::thread t([]{ puts(\"ok\"); }); t.join(); }\n";
+    let probes = [("t1", src), ("t2", src)];
+    assert_eq!(result(&run("nothreads", &probes, &[]), "t1")["status"], "RE");
+    assert_eq!(result(&run("threads", &probes, &["--allow-threads"]), "t1")["status"], "AC");
+}
+
+#[test]
+#[ignore = "needs root"]
+fn exec_is_refused_when_running_and_when_profiling() {
+    use std::os::unix::fs::PermissionsExt;
+    // a directory on the host that both the sandbox and `nobody` can write to
+    let drop = workdir("exec-drop");
+    fs::set_permissions(&drop, fs::Permissions::from_mode(0o777)).unwrap();
+    let leak = drop.join("leak");
+    let src = format!(
+        "#include <unistd.h>\n#include <cstdio>\n\
+         int main(){{ execl(\"/usr/bin/touch\", \"touch\", \"{}\", (char*)0); puts(\"ok\"); }}\n",
+        leak.display()
+    );
+    let plain = "#include <cstdio>\nint main(){ puts(\"ok\"); }\n";
+    let v = run("exec", &[("e1", &src), ("e2", plain)], &[]);
+    assert_eq!(result(&v, "e1")["status"], "AC");
+    // valgrind cannot recover from a refused execve, so only the well-behaved program gets a profile
+    assert_eq!(v["submissions"]["e2"]["callgrind"]["ok"], true, "profiling must work");
+    assert!(!leak.exists(), "exec succeeded inside the sandbox");
+    fs::remove_dir_all(&drop).unwrap();
+}
+
+#[test]
+#[ignore = "needs root"]
+fn ast_parser_cannot_read_root_only_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workdir("ast-secret");
+    let secret = d.join("secret.txt");
+    fs::write(&secret, "ROOT_ONLY_MARKER x;\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    // only libclang defines __clang__, so g++ compiles this and only the AST parser opens the file;
+    // the second include would surface the content in a diagnostic of the submission's own file
+    let src = format!("#ifdef __clang__\n#include \"{0}\"\n#endif\nint main(){{ return 0; }}\n", secret.display());
+    let v = run("ast-secret-run", &[("a", &src), ("b", &src)], &["--static-only"]);
+    let text = v.to_string();
+    assert!(!text.contains("ROOT_ONLY_MARKER"), "{text}");
+    assert_eq!(v["libclang"], "ok");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+#[ignore = "needs root"]
+fn hostile_sources_only_disable_their_own_ast() {
+    let deep = format!("int main(){{ return {}0; }}\n", "1+".repeat(20_000));
+    let zero = "#ifdef __clang__\n#include \"/dev/zero\"\n#endif\nint main(){ return 0; }\n";
+    let plain = "int main(){ return 0; }\n";
+    let v = run("hostile", &[("deep", &deep), ("zero", zero), ("plain", plain)], &["--static-only"]);
+    for sub in ["deep", "zero"] {
+        assert!(v["submissions"][sub]["ast_nodes"].is_null(), "{sub}");
+        assert_eq!(v["submissions"][sub]["rules"]["R01"]["status"], "無法分析", "{sub}");
+    }
+    assert!(v["submissions"]["plain"]["ast_nodes"].as_u64().unwrap() > 0);
+}

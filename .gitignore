@@ -1,0 +1,15 @@
+/target
+*.xlsx
+!reference/sample_report_python.xlsx
+*.trace
+cg.out
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.p12
+*.pfx
+.claude/settings.local.json
