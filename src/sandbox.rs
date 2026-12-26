@@ -346,7 +346,7 @@ impl Sandbox {
         })
     }
 
-    fn new_dir(&self, tag: &str) -> Result<(PathBuf, usize)> {
+    pub fn new_dir(&self, tag: &str) -> Result<(PathBuf, usize)> {
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
         let d = self.root.join(format!("{}_{}_{}", safe(tag), seq, rand_hex())); // unguessable name
         fs::create_dir(&d)?;

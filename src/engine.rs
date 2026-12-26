@@ -6,6 +6,7 @@ use crate::binsim::{asm_similarity, opcode_grams, parse_objdump, OBJDUMP};
 use crate::lang::{discover, discover_tests, normalize_output, Lang, Submission, TestCase};
 use crate::lint::{self, Diag, LintTools};
 use crate::pdg::{self, PdgFeatures};
+use crate::preprocess;
 use crate::profile::parse_callgrind;
 use crate::rules::{check_static, check_syscalls, load_rules, Rule, RuleResult, StaticInput};
 use crate::sandbox::{Build, Limits, Sandbox, SandboxInfo};
@@ -267,6 +268,8 @@ struct Built {
     build: Build,
     grams: Option<HashSet<u64>>,
     opcode_count: Option<usize>,
+    /// what libclang reads, C/C++ only
+    ast_input: Option<preprocess::Prepared>,
 }
 
 fn build_one(sb: &Sandbox, sub: &Submission) -> Result<Built> {
@@ -281,6 +284,7 @@ fn build_one(sb: &Sandbox, sub: &Submission) -> Result<Built> {
         }
     }
     Ok(Built {
+        ast_input: (sub.lang != Lang::Python).then(|| preprocess::prepare(sb, sub.lang, &build)),
         grams: funcs.as_ref().map(|f| opcode_grams(f, 5)),
         opcode_count: funcs.as_ref().map(|f| f.iter().map(Vec::len).sum()),
         build,
@@ -299,7 +303,10 @@ fn parse_trees(
         .map(|(s, b)| match parser {
             _ if s.lang == Lang::Python => Err("Python 不做 AST 分析".to_string()),
             Err(e) => Err(format!("無法載入 libclang: {e:#}")),
-            Ok(p) => p.parse(s.lang, &b.build).map_err(|e| format!("{e:#}")),
+            Ok(p) => {
+                let build = b.ast_input.as_ref().map_or(&b.build, |a| &a.build);
+                p.parse(s.lang, build).map_err(|e| format!("{e:#}"))
+            }
         })
         .collect()
 }
@@ -617,6 +624,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             files: &files,
             tree: trees[i].as_ref().ok(),
             ast_unavailable: trees[i].as_ref().err().map_or("", String::as_str),
+            ast_unverified: built[i].ast_input.as_ref().and_then(|a| a.unverified.as_deref()),
             diags: diags[i].as_deref(),
         };
         rule_results.extend(check_static(&input, &rules)?);
