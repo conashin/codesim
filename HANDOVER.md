@@ -35,7 +35,7 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 | `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |
 | `src/main.rs`、`src/summary.rs` | 完成 | clap CLI 與 `--json` 摘要 |
-| `.github/workflows/` | 部分 | `ci.yml` 已寫（斷言在 `ci/assert.jq`）；`release.yml`、`dependabot.yml` 未寫 |
+| `.github/` | 完成，release 未實跑 | `ci.yml`（斷言在 `ci/assert.jq`）、`release.yml`、`dependabot.yml`。發佈前需有 `LICENSE`、tag 等於 `v<Cargo 版本>`，且打在 CI 已通過的 commit；執行檔需 glibc 2.39 以上 |
 | `README.md`、`LICENSE` | **未寫** | |
 
 「未實際執行過」的意思是：能編譯，但沒有任何一次真的呼叫過，預期會有錯。
