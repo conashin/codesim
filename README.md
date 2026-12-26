@@ -176,7 +176,7 @@ chmod -R go-rwx submissions tests
 已知限制：
 
 - 提交可用 `#ifndef __clang__` 避開 AST 規則與 AST / PDG 比對（libclang 定義 `__clang__`，g++ 不定義）。
-- `strace` 與受測程式共用 CPU 上限，系統呼叫極多的程式可能被誤判超時。
+- 追蹤系統呼叫本身會耗時，系統呼叫極多的程式（預設上限下約十幾萬次）仍可能超時。
 - `io_uring` 未列入攔截。
 - 無法取得 AST 時（解析失敗、沒有任何函式定義），相關指標缺項，不計入加權。
 

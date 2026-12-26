@@ -133,7 +133,8 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 
 ## 9. 已知風險
 - libclang 定義 `__clang__` 而 g++ 不定義：學生可用 `#ifndef __clang__` 把程式碼藏過 AST 規則與 AST/PDG 比對（Python 版亦同）。可考慮加一條禁止 `__clang__` 的 regex 規則。
-- `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
+- CPU 上限只設在受測程式上（父行程以受測程式的使用者身分執行 `prlimit --pid`，不需 `CAP_SYS_RESOURCE`），但追蹤造成的停頓本身仍計入受測程式（每次系統呼叫約 20 µs），牆鐘上限也照算：系統呼叫極多的程式（預設上限下約十幾萬次）仍會超時。無法這樣設定時退回舊行為並在報告註明。不可改用 `prlimit` 指令啟動：多出的 `execve` 會讓 `when=` 計數放行新執行緒的第一次 exec。
+- 追蹤檔受 `fsize` 上限（64 MB）約束：帶大型參數的系統呼叫極多時 `strace` 被 `SIGXFSZ` 終止，判為 RE。
 - `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。
 - `--allow-threads` 放行 `clone`，等同也放行 `fork`。
 - aarch64 只在 CI（`ubuntu-24.04-arm`）實跑過。

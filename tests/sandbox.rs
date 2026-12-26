@@ -128,7 +128,7 @@ fn no_process_outlives_its_run() {
         &[
             // leaves the process group, so killing the group does not reach it
             ("zz_setsid", "#include <unistd.h>\nint main(){ setsid(); sleep(40); }\n"),
-            // makes the tracer burn through its CPU limit; without a tracer nothing is intercepted
+            // makes a huge number of intercepted calls before it goes to sleep
             (
                 "zz_flood",
                 "#include <unistd.h>\n#include <sys/syscall.h>\n\
@@ -209,4 +209,53 @@ fn hostile_sources_only_disable_their_own_ast() {
         assert_eq!(v["submissions"][sub]["rules"]["R01"]["status"], "無法分析", "{sub}");
     }
     assert!(v["submissions"]["plain"]["ast_nodes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn the_cpu_limit_applies_to_the_program_and_not_to_its_tracer() {
+    // Asked of the kernel rather than timed: how much CPU tracing costs varies with the machine.
+    let limits = "#include <cstdio>\n#include <cstring>\n#include <unistd.h>\n#include <sys/resource.h>\n\
+        int main(){\n\
+          rlimit own; getrlimit(RLIMIT_CPU, &own);\n\
+          for (int i = 0; i < 1000 && own.rlim_cur != 1; ++i) { usleep(1000); getrlimit(RLIMIT_CPU, &own); }\n\
+          if (own.rlim_cur != 1 || own.rlim_max != 2) return 2;\n\
+          int tracer = 0; char line[256]; FILE *f = fopen(\"/proc/self/status\", \"r\");\n\
+          while (fgets(line, sizeof line, f)) sscanf(line, \"TracerPid: %d\", &tracer); fclose(f);\n\
+          if (!tracer) return 3;\n\
+          char path[64]; snprintf(path, sizeof path, \"/proc/%d/limits\", tracer); f = fopen(path, \"r\");\n\
+          unsigned long soft = 0; while (fgets(line, sizeof line, f)) sscanf(line, \"Max cpu time %lu\", &soft); fclose(f);\n\
+          if (soft == 0 || soft > own.rlim_cur) puts(\"ok\"); else return 4; }\n";
+    let spin = "int main(){ for (volatile long i = 0;; ++i) {} }\n";
+    let v = run("tracerlimit", &[("t1", limits), ("spin", spin)], &["--cpu", "1", "--wall", "15", "--no-valgrind"]);
+    assert_eq!(result(&v, "t1")["status"], "AC", "{}", result(&v, "t1"));
+    // the program is still stopped by its CPU time, not only by the wall clock
+    assert_eq!(result(&v, "spin")["signal"], "SIGXCPU", "{}", result(&v, "spin"));
+}
+
+#[test]
+#[ignore = "needs root"]
+fn a_thread_cannot_exec_either() {
+    let src = "#include <thread>\n#include <cstdio>\n#include <cerrno>\n#include <unistd.h>\n\
+        int main(){ std::thread t([]{ execl(\"/bin/echo\", \"echo\", \"no\", (char*)0);\n\
+          if (errno == EACCES) puts(\"ok\"); }); t.join(); }\n";
+    let v = run("threadexec", &[("t1", src), ("t2", src)], &["--allow-threads", "--no-valgrind"]);
+    assert_eq!(result(&v, "t1")["status"], "AC", "{}", result(&v, "t1"));
+}
+
+#[test]
+#[ignore = "needs root"]
+fn no_process_outlives_a_tracer_stopped_by_its_output_limit() {
+    // the trace outgrows the file size limit long before the program uses up its CPU time
+    let src = "#include <sys/uio.h>\n#include <unistd.h>\n\
+        int main(){ static char buf[80]; iovec v[64]; for (auto &e : v) { e.iov_base = buf; e.iov_len = sizeof buf; }\n\
+          for (int i = 0; i < 20000; ++i) if (writev(-1, v, 64) != -1) return 4; sleep(40); }\n";
+    let v = run("bigtrace", &[("zz_bigtrace", src), ("t2", "int main(){}\n")], &["--wall", "20", "--no-valgrind"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(result(&v, "zz_bigtrace")["signal"], "SIGXFSZ", "{}", result(&v, "zz_bigtrace"));
+    let left = survivors("zz_bigtrace");
+    for pid in &left {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+    assert!(left.is_empty(), "processes survived the run: {left:?}");
 }
