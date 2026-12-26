@@ -40,6 +40,7 @@ fn d_true() -> bool {
     true
 }
 
+#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug, Deserialize)]
 pub struct Rule {
     pub id: String,
@@ -97,7 +98,10 @@ fn re(pat: &str, rule: &str) -> Result<Regex> {
     Regex::new(pat).with_context(|| format!("規則 {rule}: 無效的 regex {pat}"))
 }
 
-pub fn load_rules(path: Option<&Path>) -> Result<(Vec<Rule>, Vec<(String, String)>)> {
+/// (enabled rules, `feature_regex` overrides as (name, pattern))
+pub type RuleSet = (Vec<Rule>, Vec<(String, String)>);
+
+pub fn load_rules(path: Option<&Path>) -> Result<RuleSet> {
     let text = match path {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("讀不到規則檔 {}", p.display()))?,
         None => DEFAULT_RULES.to_string(),
@@ -127,7 +131,7 @@ fn judge(sub: &str, rule: &Rule, hits: Vec<Hit>, mut note: String) -> RuleResult
     let bad = if rule.action == "forbid" { !hits.is_empty() } else { hits.len() < rule.min };
     if bad && rule.action == "require" {
         if !note.is_empty() {
-            note.push_str("；");
+            note.push('；');
         }
         note.push_str(&format!("需要至少 {} 處，只找到 {} 處", rule.min, hits.len()));
     }

@@ -4,10 +4,10 @@
 //!  1. rlimits      CPU time, address space, output file size, open files, no core dumps
 //!  2. wall clock   timeout; the whole process group is killed
 //!  3. namespaces   `unshare -n -i -m`: empty network namespace, private IPC, private mount namespace
-//!                  where /tmp, /var/tmp and /dev/shm are replaced by throw-away tmpfs
+//!     where /tmp, /var/tmp and /dev/shm are replaced by throw-away tmpfs
 //!  4. privileges   the tracee runs as `nobody` (strace -u); compilers and linters via setpriv
 //!  5. syscalls     `strace -f` records every syscall; dangerous ones are *intercepted* by fault
-//!                  injection (they return EPERM and never reach the kernel)
+//!     injection (they return EPERM and never reach the kernel)
 //!  6. filesystem   fresh working directory per run; trace files live where the tracee cannot reach
 use crate::lang::{Lang, Submission};
 use anyhow::{Context, Result};
@@ -223,6 +223,7 @@ struct ExecSpec<'a> {
 
 impl Sandbox {
     pub fn new(limits: Limits, allow_threads: bool) -> Result<Sandbox> {
+        // SAFETY: geteuid has no preconditions and cannot fail.
         let is_root = unsafe { libc::geteuid() } == 0;
         // Must NOT live under /tmp (hidden by a tmpfs inside the sandbox) and must be traversable by nobody.
         let workroot = if is_root {
@@ -574,8 +575,10 @@ impl Sandbox {
         fs::write(&p, data)?;
         Ok(p)
     }
+}
 
-    pub fn cleanup(&self) {
+impl Drop for Sandbox {
+    fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
 }

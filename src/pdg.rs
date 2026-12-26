@@ -3,7 +3,7 @@
 //! Nodes are simple statements and branch/loop predicates of one function.
 //!  * control edges: enclosing predicate -> statement (structured nesting; break/continue/goto ignored)
 //!  * data edges:    definition of a variable -> use of that variable (flow-INSENSITIVE def-use;
-//!                   writes/reads through a pointer `*p` / `p[i]` are tracked as the pseudo variable `*p`)
+//!    writes/reads through a pointer `*p` / `p[i]` are tracked as the pseudo variable `*p`)
 //!
 //! Two programs are compared on the multiset of labelled edges (src label, edge type, dst label).
 //! Reordering independent statements, renaming, and inserting unrelated dead code leave most

@@ -1,6 +1,7 @@
-#![allow(dead_code)] // WIP: engine.rs / report.rs / CLI are not written yet (see HANDOVER.md)
+//! codesim: code similarity checker for C++11 assignments (Linux only).
 mod ast;
 mod binsim;
+mod engine;
 mod lang;
 mod lint;
 mod pdg;
@@ -8,8 +9,97 @@ mod profile;
 mod rules;
 mod sandbox;
 mod static_sim;
+mod summary;
 mod trace;
 mod util;
-fn main() {
-    eprintln!("codesim (Rust) is work in progress: see HANDOVER.md");
+
+use anyhow::{ensure, Context, Result};
+use clap::Parser;
+use std::path::PathBuf;
+
+/// 程式碼相似度檢查：沙箱 syscall 攔截 + 行為比對 + token / AST / PDG 靜態比對 + 作業規則與 lint
+#[derive(Parser)]
+#[command(name = "codesim", version)]
+struct Cli {
+    /// 提交資料夾：每個 .cpp/.c/.py 檔，或每個子資料夾為一份提交
+    submissions: PathBuf,
+    /// 測資資料夾 (*.in，可選 *.out/*.ans)
+    #[arg(long, value_name = "DIR")]
+    tests: Option<PathBuf>,
+    /// 規則 JSON（預設使用內建 rules.default.json）
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
+    /// 輸出 Excel 路徑（尚未實作）
+    #[arg(long, value_name = "XLSX")]
+    out: Option<PathBuf>,
+    /// 輸出 JSON 摘要
+    #[arg(long, value_name = "FILE")]
+    json: Option<PathBuf>,
+    /// 平行執行數（預設為 CPU 數）
+    #[arg(long)]
+    jobs: Option<usize>,
+    /// 每次執行 CPU 秒數上限
+    #[arg(long, default_value_t = 2)]
+    cpu: u64,
+    /// 每次執行牆鐘秒數上限
+    #[arg(long, default_value_t = 6.0)]
+    wall: f64,
+    /// 記憶體上限 (MB)
+    #[arg(long, default_value_t = 512)]
+    mem: u64,
+    /// 取前 N 組測資產生變異測資（0 = 關閉）
+    #[arg(long, default_value_t = 3)]
+    mutate: usize,
+    /// 不做 callgrind 剖析
+    #[arg(long)]
+    no_valgrind: bool,
+    /// 不執行 lint
+    #[arg(long)]
+    no_lint: bool,
+    /// 只編譯與靜態分析，不執行受測程式（不需要 root）
+    #[arg(long)]
+    static_only: bool,
+    /// 允許 clone/clone3（多執行緒作業才需要）
+    #[arg(long)]
+    allow_threads: bool,
+}
+
+fn options(cli: &Cli) -> Result<engine::Options> {
+    ensure!(cli.submissions.is_dir(), "找不到提交資料夾 {}", cli.submissions.display());
+    ensure!(cli.cpu > 0 && cli.cpu <= 3600, "--cpu 必須介於 1 到 3600");
+    ensure!(cli.wall > 0.0 && cli.wall <= 3600.0, "--wall 必須大於 0 且不超過 3600");
+    ensure!(cli.mem > 0 && cli.mem <= 1 << 20, "--mem 必須介於 1 到 1048576");
+    Ok(engine::Options {
+        submissions: cli.submissions.clone(),
+        tests: cli.tests.clone(),
+        rules: cli.rules.clone(),
+        limits: sandbox::Limits { cpu_sec: cli.cpu, wall_sec: cli.wall, mem_mb: cli.mem, ..Default::default() },
+        jobs: cli.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        mutate: cli.mutate,
+        valgrind: !cli.no_valgrind,
+        lint: !cli.no_lint,
+        static_only: cli.static_only,
+        allow_threads: cli.allow_threads,
+    })
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.out.is_some() {
+        eprintln!("注意：Excel 輸出尚未實作，--out 會被忽略");
+    }
+    let analysis = engine::analyze(&options(&cli)?, &|line| eprintln!("{line}"))?;
+    match &cli.json {
+        Some(path) => {
+            let text = serde_json::to_string_pretty(&summary::to_json(&analysis))?;
+            std::fs::write(path, text).with_context(|| format!("無法寫入 {}", path.display()))?;
+            eprintln!("JSON 摘要已輸出：{}", path.display());
+        }
+        None => {
+            for p in &analysis.pairs {
+                println!("{}\t{}\t{:.3}\t{}", p.a, p.b, p.overall, p.verdict.label());
+            }
+        }
+    }
+    Ok(())
 }

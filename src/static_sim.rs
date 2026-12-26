@@ -68,6 +68,7 @@ pub struct Tok {
     pub line: usize,
 }
 
+#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug, Default)]
 pub struct StaticProfile {
     pub raw: String,
@@ -275,7 +276,7 @@ pub fn gst(a: &[&str], b: &[&str], min_len: usize) -> (f64, Vec<(usize, usize, u
         }
     }
     let covered: usize = tiles.iter().map(|t| t.2).sum();
-    tiles.sort_by(|x, y| y.2.cmp(&x.2));
+    tiles.sort_by_key(|x| std::cmp::Reverse(x.2));
     (2.0 * covered as f64 / (a.len() + b.len()) as f64, tiles)
 }
 
@@ -307,6 +308,9 @@ pub fn cohort_idf<'a>(profiles: impl Iterator<Item = &'a StaticProfile>) -> Hash
     df.into_iter().map(|(h, c)| (h, (1.0 + n / c).ln())).collect()
 }
 
+/// (lines in A, lines in B, token count) of one matched tile
+pub type Region = ((usize, usize), (usize, usize), usize);
+
 pub struct StaticScores {
     pub text: f64,
     pub token_ngram: f64,
@@ -314,8 +318,7 @@ pub struct StaticScores {
     pub winnow_contain: f64,
     pub gst: f64,
     pub feature: f64,
-    /// (lines in A, lines in B, token count)
-    pub regions: Vec<((usize, usize), (usize, usize), usize)>,
+    pub regions: Vec<Region>,
 }
 
 pub fn static_similarity(a: &StaticProfile, b: &StaticProfile, idf: &HashMap<u64, f64>) -> StaticScores {
@@ -323,7 +326,8 @@ pub fn static_similarity(a: &StaticProfile, b: &StaticProfile, idf: &HashMap<u64
     let token_ngram = jaccard(&a.kgrams, &b.kgrams);
     let w = |h: &u64| idf.get(h).copied().unwrap_or(1.0);
     let inter: Vec<&u64> = a.fingerprints.intersection(&b.fingerprints).collect();
-    let w_inter: f64 = inter.iter().map(|h| w(h)).sum();
+    // an empty f64 sum is -0.0; adding 0.0 keeps reports from printing it
+    let w_inter = inter.iter().map(|h| w(h)).sum::<f64>() + 0.0;
     let w_union: f64 = a.fingerprints.union(&b.fingerprints).map(w).sum();
     let winnow = if w_union > 0.0 { w_inter / w_union } else { 0.0 };
     let frac = |n: usize| if n == 0 { 0.0 } else { inter.len() as f64 / n as f64 };

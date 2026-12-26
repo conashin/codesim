@@ -138,6 +138,7 @@ pub fn ir_similarity(a: u64, b: u64) -> f64 {
     }
 }
 
+#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 /// Strip template arguments and namespaces so API names fit in a column header.
 pub fn short_api(name: &str) -> String {
     let mut out = String::new();

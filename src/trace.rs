@@ -1,7 +1,9 @@
 //! strace output parsing, syscall abstraction and syscall-level behavioural features.
+use crate::profile::{ir_similarity, CgProfile};
 use crate::sandbox::MARKER_PATH;
+use crate::util::{cosine, jaccard, lcs_ratio};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -228,6 +230,77 @@ pub fn ngrams(seq: &[String], n: usize) -> HashSet<u64> {
     seq.windows(n).map(|w| crate::util::fnv(w.iter())).collect()
 }
 
+/// Behaviour of one submission across all test inputs.
+#[derive(Clone, Debug, Default)]
+pub struct BehaviourProfile {
+    /// false when the submission did not build (or was never executed)
+    pub ok: bool,
+    /// test -> run-length compressed core tokens
+    pub comp: HashMap<String, Vec<String>>,
+    /// test -> normalised stdout (None = crashed)
+    pub outputs: HashMap<String, Option<Vec<u8>>>,
+    pub correct: HashMap<String, Option<bool>>,
+    pub hist: HashMap<String, f64>,
+    pub grams: HashSet<u64>,
+    /// mutant -> (status, signal, output hash)
+    pub mut_class: HashMap<String, (String, String, u64)>,
+    pub cg: Option<CgProfile>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DynScores {
+    /// only the metrics that could be measured, all in [0, 1]
+    pub metrics: BTreeMap<&'static str, f64>,
+    /// original tests both got wrong with identical output
+    pub shared_wrong: usize,
+}
+
+/// None when either side has no behaviour at all.
+pub fn dynamic_similarity(
+    a: &BehaviourProfile,
+    b: &BehaviourProfile,
+    tests: &[String],
+    mutants: &[String],
+) -> Option<DynScores> {
+    if !(a.ok && b.ok) {
+        return None;
+    }
+    let none = Vec::new();
+    let ratios: Vec<f64> = tests
+        .iter()
+        .chain(mutants)
+        .map(|t| lcs_ratio(a.comp.get(t).unwrap_or(&none), b.comp.get(t).unwrap_or(&none)))
+        .collect();
+    let (mut same_out, mut shared_wrong) = (0usize, 0usize);
+    for t in tests {
+        let (Some(Some(oa)), Some(Some(ob))) = (a.outputs.get(t), b.outputs.get(t)) else { continue };
+        if oa == ob {
+            same_out += 1;
+            let wrong = |p: &BehaviourProfile| p.correct.get(t) == Some(&Some(false));
+            if wrong(a) && wrong(b) {
+                shared_wrong += 1;
+            }
+        }
+    }
+    let frac = |n: usize, of: usize| if of == 0 { 0.0 } else { n as f64 / of as f64 };
+    let mut m = BTreeMap::new();
+    m.insert("sys_ngram", jaccard(&a.grams, &b.grams));
+    m.insert("sys_hist", cosine(&a.hist, &b.hist, true));
+    m.insert("sys_seq", if ratios.is_empty() { 0.0 } else { ratios.iter().sum::<f64>() / ratios.len() as f64 });
+    m.insert("io_equiv", frac(same_out, tests.len()));
+    if !mutants.is_empty() {
+        let same = mutants.iter().filter(|t| a.mut_class.get(*t) == b.mut_class.get(*t)).count();
+        m.insert("quirk", frac(same, mutants.len()));
+    }
+    if let (Some(ca), Some(cb)) = (&a.cg, &b.cg) {
+        if ca.ok && cb.ok {
+            m.insert("api", cosine(&ca.api, &cb.api, true));
+            m.insert("ir", ir_similarity(ca.ir_user, cb.ir_user));
+        }
+    }
+    Some(DynScores { metrics: m, shared_wrong })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +331,19 @@ mod tests {
             ["read:stdin", "socket:BLOCKED", "clone3:BLOCKED", "openat:other", "write:stdout", "write:stdout"]
         );
         assert_eq!(compress(&core).last().unwrap(), "write:stdout*1");
+    }
+
+    #[test]
+    fn dynamic_scores_and_shared_wrong() {
+        let mut a = BehaviourProfile { ok: true, ..Default::default() };
+        a.outputs.insert("01".into(), Some(b"7".to_vec()));
+        a.correct.insert("01".into(), Some(false));
+        a.hist.insert("write:stdout".into(), 2.0);
+        let b = a.clone();
+        let d = dynamic_similarity(&a, &b, &["01".into()], &[]).unwrap();
+        assert_eq!(d.shared_wrong, 1);
+        assert_eq!(d.metrics["io_equiv"], 1.0);
+        assert!(!d.metrics.contains_key("quirk") && !d.metrics.contains_key("api"));
+        assert!(dynamic_similarity(&a, &BehaviourProfile::default(), &[], &[]).is_none());
     }
 }

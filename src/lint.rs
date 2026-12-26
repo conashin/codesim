@@ -11,6 +11,7 @@ pub const TIDY_CHECKS: &str = "-*,bugprone-*,clang-analyzer-*,performance-*,misc
 cppcoreguidelines-init-variables,readability-misleading-indentation,-bugprone-easily-swappable-parameters,\
 -bugprone-narrowing-conversions,-clang-analyzer-security.insecureAPI.*";
 
+#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug)]
 pub struct Diag {
     pub tool: &'static str,

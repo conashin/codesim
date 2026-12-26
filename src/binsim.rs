@@ -6,8 +6,6 @@
 use crate::util::{fnv, jaccard};
 use regex::Regex;
 use std::collections::HashSet;
-use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 
 const SKIP: &[&str] = &[
@@ -70,11 +68,9 @@ pub fn parse_objdump(out: &str) -> Vec<Vec<String>> {
     funcs
 }
 
-/// Per-function opcode sequences of the user code in .text (None if objdump is unavailable).
-pub fn opcode_seq(exe: &Path) -> Option<Vec<Vec<String>>> {
-    let out = Command::new("objdump").args(["-d", "-j", ".text", "--no-show-raw-insn"]).arg(exe).output().ok()?;
-    out.status.success().then(|| parse_objdump(&String::from_utf8_lossy(&out.stdout)))
-}
+/// objdump invocation (the executable is appended). The binary is built from untrusted code, so
+/// the caller runs this through the sandbox tool runner and feeds the output to `parse_objdump`.
+pub const OBJDUMP: &[&str] = &["objdump", "-d", "-j", ".text", "--no-show-raw-insn"];
 
 pub fn opcode_grams(funcs: &[Vec<String>], n: usize) -> HashSet<u64> {
     let mut g = HashSet::new();
