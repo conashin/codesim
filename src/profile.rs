@@ -42,10 +42,13 @@ fn norm_name(n: &str) -> String {
         }
         _ => n,
     };
-    match n.find(" [clone") {
-        Some(i) => n[..i].trim().to_string(),
-        None => n.trim().to_string(),
+    // drop only the bracketed tag: callgrind's recursion level ('2) may follow it
+    let mut n = n.to_string();
+    while let Some(i) = n.find("[clone ") {
+        let Some(len) = n[i..].find(']') else { break };
+        n.replace_range(i..=i + len, "");
     }
+    n.trim().to_string()
 }
 
 type Key = (String, String);
@@ -163,6 +166,14 @@ pub fn short_api(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_tag_is_removed_but_recursion_level_kept() {
+        assert_eq!(norm_name("sort(int*) [clone .isra.0]"), "sort(int*)");
+        assert_eq!(norm_name("sort(int*) [clone .isra.0]'2"), "sort(int*) '2");
+        assert_eq!(norm_name("walk(int)'2"), "walk(int)'2");
+        assert_eq!(norm_name("memcpy@@GLIBC_2.14"), "memcpy");
+    }
 
     #[test]
     fn callgrind_api_calls() {

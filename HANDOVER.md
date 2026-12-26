@@ -41,7 +41,6 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 「未實際執行過」的意思是：能編譯，但沒有任何一次真的呼叫過，預期會有錯。
 
 ## 4. 待辦
-- 以 `reference/sample_report_python.xlsx` 逐項核對數值。
 - `release.yml` 尚未以 tag 實跑。
 
 ## 5. 規格補充
@@ -115,7 +114,8 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 
 ## 8. 與 Python 版的差異（有意的）
 - 文字行相似度：Python 用 `difflib` 比率，Rust 用 `2·LCS/(n+m)`；數值會略有不同。
-- 雜湊：Python 用 blake2b，Rust 用 FNV-1a；不影響相似度。
+- 雜湊：Python 用 blake2b，Rust 用 FNV-1a。Jaccard 類指標不受影響；Winnowing 取每個視窗中雜湊值最小者，選到的指紋不同，所以 `winnow`、`winnow_contain` 與指紋數和 Python 版不同（樣本上最大差 0.056／0.082）。
+- 剖析時 Rust 版另把 `call_weak_fn`（aarch64 啟動碼）排除在學生函式之外。
 - strace 的攔截清單每項加 `?` 前綴，容忍該架構不存在的 syscall（arm64 沒有 `fork`、`unlink` 等）。已在 x86_64 確認 strace 6.8 接受此語法；aarch64 已由 CI 實跑通過。
 
 - 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
