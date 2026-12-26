@@ -92,6 +92,25 @@ fn dangerous_syscalls_are_stopped() {
 
 #[test]
 #[ignore = "needs root"]
+fn io_uring_is_refused() {
+    // a ring performs file and network operations without the syscalls strace intercepts. All three
+    // entry points must say EPERM: unintercepted, a bad descriptor makes enter/register say EBADF,
+    // which holds even on a host where `kernel.io_uring_disabled` already refuses setup.
+    let src = "#include <sys/syscall.h>\n#include <unistd.h>\n#include <cerrno>\n#include <cstdio>\n\
+         static bool refused(long rc) { return rc == -1 && errno == EPERM; }\n\
+         int main(){\n\
+             char params[256] = {0};\n\
+             bool setup = refused(syscall(SYS_io_uring_setup, 1, params));\n\
+             bool enter = refused(syscall(SYS_io_uring_enter, -1, 0, 0, 0, 0, 0));\n\
+             bool reg = refused(syscall(SYS_io_uring_register, -1, 0, 0, 0));\n\
+             if (setup && enter && reg) puts(\"ok\");\n\
+         }\n";
+    let v = run("uring", &[("u1", src), ("u2", src)], &[]);
+    assert_eq!(result(&v, "u1")["status"], "AC", "{}", result(&v, "u1"));
+}
+
+#[test]
+#[ignore = "needs root"]
 fn crashes_and_limits_are_classified() {
     let v = run(
         "limits",
