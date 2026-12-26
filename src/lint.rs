@@ -5,13 +5,13 @@ use crate::lang::Lang;
 use crate::sandbox::{which, Build, Sandbox, CPP_STD, C_STD};
 use regex::Regex;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub const TIDY_CHECKS: &str = "-*,bugprone-*,clang-analyzer-*,performance-*,misc-unused-*,misc-redundant-expression,\
 cppcoreguidelines-init-variables,readability-misleading-indentation,-bugprone-easily-swappable-parameters,\
 -bugprone-narrowing-conversions,-clang-analyzer-security.insecureAPI.*";
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug)]
 pub struct Diag {
     pub tool: &'static str,
@@ -76,6 +76,11 @@ pub fn parse_diagnostics(tool: &'static str, text: &str) -> Vec<Diag> {
     out
 }
 
+/// clang-tidy reports absolute paths: the sandbox's throwaway directory must not reach the report.
+fn relative_to(dir: &Path, output: &str) -> String {
+    output.replace(&format!("{}/", dir.display()), "")
+}
+
 pub fn run(sb: &Sandbox, build: &Build, lang: Lang, tools: &LintTools) -> Vec<Diag> {
     if lang == Lang::Python {
         return vec![];
@@ -87,14 +92,15 @@ pub fn run(sb: &Sandbox, build: &Build, lang: Lang, tools: &LintTools) -> Vec<Di
     if tools.gcc {
         let mut cmd = vec![cc, &std_flag, "-Wall", "-Wextra", "-fsyntax-only", "-fdiagnostics-color=never"];
         cmd.extend(&srcs);
-        diags.extend(parse_diagnostics("gcc", &sb.run_tool(&cmd, &build.dir, 60.0).1));
+        diags.extend(parse_diagnostics("gcc", &relative_to(&build.dir, &sb.run_tool(&cmd, &build.dir, 60.0).1)));
     }
     if tools.clang_tidy {
         let checks = format!("-checks={TIDY_CHECKS}");
         let mut cmd = vec!["clang-tidy", "--quiet", &checks];
         cmd.extend(&srcs);
         cmd.extend(["--", &std_flag]);
-        diags.extend(parse_diagnostics("clang-tidy", &sb.run_tool(&cmd, &build.dir, 120.0).1));
+        diags
+            .extend(parse_diagnostics("clang-tidy", &relative_to(&build.dir, &sb.run_tool(&cmd, &build.dir, 120.0).1)));
     }
     if tools.cppcheck {
         let lang_std = format!("--std={std}");
@@ -107,7 +113,7 @@ pub fn run(sb: &Sandbox, build: &Build, lang: Lang, tools: &LintTools) -> Vec<Di
             "--template={file}:{line}:{column}: {severity}: {message} [{id}]",
         ];
         cmd.extend(&srcs);
-        diags.extend(parse_diagnostics("cppcheck", &sb.run_tool(&cmd, &build.dir, 120.0).1));
+        diags.extend(parse_diagnostics("cppcheck", &relative_to(&build.dir, &sb.run_tool(&cmd, &build.dir, 120.0).1)));
     }
     // the same finding reported by two tools under different ids is kept: ids are the evidence
     diags.retain(|d| !d.file.contains("zz_codesim_marker"));
@@ -117,6 +123,12 @@ pub fn run(sb: &Sandbox, build: &Build, lang: Lang, tools: &LintTools) -> Vec<Di
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_directory_is_stripped() {
+        let t = relative_to(Path::new("/w/run_1/build_a"), "/w/run_1/build_a/a.cpp:1:2: warning: x [y]\n");
+        assert_eq!(parse_diagnostics("clang-tidy", &t)[0].file, "a.cpp");
+    }
 
     #[test]
     fn parses_gcc_and_tidy() {

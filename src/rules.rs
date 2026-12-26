@@ -40,7 +40,6 @@ fn d_true() -> bool {
     true
 }
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug, Deserialize)]
 pub struct Rule {
     pub id: String,

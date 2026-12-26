@@ -79,7 +79,6 @@ impl Verdict {
     }
 }
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 pub struct RunRecord {
     pub sub: String,
     pub test: String,
@@ -117,7 +116,6 @@ pub struct SubResult {
     pub behaviour: BehaviourProfile,
 }
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 pub struct PairResult {
     pub a: String,
     pub b: String,
@@ -141,7 +139,6 @@ pub struct PairResult {
     pub verdict: Verdict,
 }
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 pub struct Analysis {
     pub subs: Vec<SubResult>,
     pub tests: Vec<TestCase>,
@@ -156,7 +153,8 @@ pub struct Analysis {
     pub libclang: Result<(), String>,
     pub lint_tools: Option<String>,
     pub limits: Limits,
-    pub feature_names: Vec<String>,
+    /// (name, regex) as configured, without the added `(?m)` flag
+    pub feature_rules: Vec<(String, String)>,
     pub static_only: bool,
     pub started_unix: u64,
     pub elapsed_sec: f64,
@@ -672,7 +670,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         libclang,
         lint_tools: lint_tools.map(|t| t.describe()),
         limits: opts.limits.clone(),
-        feature_names: features.into_iter().map(|f| f.0).collect(),
+        feature_rules: features.into_iter().map(|(n, re)| (n, re.as_str().trim_start_matches("(?m)").into())).collect(),
         static_only: opts.static_only,
         started_unix,
         elapsed_sec: t0.elapsed().as_secs_f64(),

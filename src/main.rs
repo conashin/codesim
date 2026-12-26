@@ -5,8 +5,10 @@ mod binsim;
 mod engine;
 mod lang;
 mod lint;
+mod methods;
 mod pdg;
 mod profile;
+mod report;
 mod rules;
 mod sandbox;
 mod static_sim;
@@ -30,7 +32,7 @@ struct Cli {
     /// 規則 JSON（預設使用內建 rules.default.json）
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
-    /// 輸出 Excel 路徑（尚未實作）
+    /// 輸出 Excel 路徑（未指定 --json 時預設 report.xlsx）
     #[arg(long, value_name = "XLSX")]
     out: Option<PathBuf>,
     /// 輸出 JSON 摘要
@@ -96,21 +98,16 @@ fn main() -> Result<()> {
         return astworker::worker_main(&job);
     }
     let cli = Cli::parse();
-    if cli.out.is_some() {
-        eprintln!("注意：Excel 輸出尚未實作，--out 會被忽略");
-    }
     let analysis = engine::analyze(&options(&cli)?, &|line| eprintln!("{line}"))?;
-    match &cli.json {
-        Some(path) => {
-            let text = serde_json::to_string_pretty(&summary::to_json(&analysis))?;
-            std::fs::write(path, text).with_context(|| format!("無法寫入 {}", path.display()))?;
-            eprintln!("JSON 摘要已輸出：{}", path.display());
-        }
-        None => {
-            for p in &analysis.pairs {
-                println!("{}\t{}\t{:.3}\t{}", p.a, p.b, p.overall, p.verdict.label());
-            }
-        }
+    if let Some(path) = &cli.json {
+        let text = serde_json::to_string_pretty(&summary::to_json(&analysis))?;
+        std::fs::write(path, text).with_context(|| format!("無法寫入 {}", path.display()))?;
+        eprintln!("JSON 摘要已輸出：{}", path.display());
+    }
+    let out = cli.out.or_else(|| cli.json.is_none().then(|| PathBuf::from("report.xlsx")));
+    if let Some(path) = out {
+        report::write_report(&analysis, &path)?;
+        eprintln!("報告已輸出：{}", path.display());
     }
     Ok(())
 }

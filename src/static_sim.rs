@@ -68,7 +68,6 @@ pub struct Tok {
     pub line: usize,
 }
 
-#[allow(dead_code)] // read by the Excel report (report.rs, not written yet)
 #[derive(Clone, Debug, Default)]
 pub struct StaticProfile {
     pub raw: String,

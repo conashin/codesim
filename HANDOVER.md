@@ -17,7 +17,7 @@
 
 ## 3. 現況
 
-CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；完整沙箱流程已以 root 在 x86_64 與 aarch64（CI）實跑。
+CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 root 實跑 `samples/`；完整沙箱流程已以 root 在 x86_64 與 aarch64（CI）實跑。
 
 | 檔案 | 狀態 | 說明 |
 |---|---|---|
@@ -33,9 +33,9 @@ CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 ro
 | `src/rules.rs` | 已實跑，缺單元測試 | ast / regex / syscall / lint 四種皆跑過 |
 | `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
 | `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
-| `src/report.rs` | **未寫** | Excel 輸出 |
+| `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |
 | `src/main.rs`、`src/summary.rs` | 完成 | clap CLI 與 `--json` 摘要 |
-| `.github/workflows/` | 部分 | `ci.yml` 已寫（斷言在 `ci/assert.jq`）；`release.yml`、`dependabot.yml` 未寫；`report.xlsx` 待第 3 段後才上傳 |
+| `.github/workflows/` | 部分 | `ci.yml` 已寫（斷言在 `ci/assert.jq`）；`release.yml`、`dependabot.yml` 未寫 |
 | `README.md`、`LICENSE` | **未寫** | |
 
 「未實際執行過」的意思是：能編譯，但沒有任何一次真的呼叫過，預期會有錯。
@@ -124,6 +124,9 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 
 - 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
 - `objdump` 改在沙箱內執行（Python 版在沙箱外）。
+- Excel 的指標值不四捨五入（Python 版取 4 位），公式重算值與程式算出的快取值一致，門檻邊緣不會翻轉。
+- Excel 多了 `Lint` 工作表、AST / PDG 欄位與權重；`--out` 在未指定 `--json` 時預設 `report.xlsx`（Python 版為 `similarity_report.xlsx`）。
+- `rust_xlsxwriter` 0.107 與其相依的 `zip` 使 `rust-version` 為 1.89。
 - 無法降權時預設拒絕執行（`--allow-unprivileged` 放行）；Python 版照常執行，提交可用 `#include` 讀到執行者的檔案。
 - **execve 攔截**：`strace` 的 `when=` 不計啟動受測程式的那次，Python 版的 `when=2+` 實際上放行第一次 exec。Rust 版執行時用 `1+`，valgrind 剖析的起點於啟動時實測（`/usr/bin/valgrind` 在部分發行版是 shell script）。
 - `strace --kill-on-exit`：追蹤器因任何原因結束時連同受測程式一起結束（含 `setsid` 脫離群組者）。
