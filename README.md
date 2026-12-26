@@ -210,4 +210,4 @@ sudo -E env "PATH=$PATH" cargo test --release --test sandbox --test samples -- -
 
 ## 授權
 
-[MIT](LICENSE)
+[BSD 3-Clause](LICENSE)
