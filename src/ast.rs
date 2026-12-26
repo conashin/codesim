@@ -1,0 +1,328 @@
+//! libclang front end: parse C/C++ (C++11) into a plain Rust tree, then derive AST similarity features.
+//!
+//! libclang is loaded at run time (dlopen), so the binary still starts when it is missing; AST
+//! rules, AST similarity and the PDG are then reported as "無法分析".
+use crate::lang::Lang;
+use crate::util::fnv;
+use clang_sys::*;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_uint};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::ptr;
+
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    /// clang kind spelling, e.g. `ArraySubscriptExpr`, `UnaryOperator`, `CallExpr`
+    pub kind: String,
+    pub spelling: String,
+    /// operator spelling for Unary/Binary/CompoundAssign operators
+    pub op: String,
+    pub line: u32,
+    pub col: u32,
+    pub file: String,
+    pub children: Vec<usize>,
+    pub usr: String,
+    pub ref_usr: String,
+    pub ref_kind: String,
+    pub is_def: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    pub roots: Vec<usize>,
+    pub errors: Vec<String>,
+}
+
+/// Load libclang for the current thread. All AST work must happen on the thread that called this.
+pub fn init() -> Result<(), String> {
+    if is_loaded() {
+        return Ok(());
+    }
+    load()
+}
+
+fn cx(s: CXString) -> String {
+    // SAFETY: `s` is a valid CXString returned by libclang and is disposed exactly once here.
+    unsafe {
+        let p = clang_getCString(s);
+        let out = if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() };
+        clang_disposeString(s);
+        out
+    }
+}
+
+/// System include directories of the GNU toolchain, so libclang sees the same headers as g++.
+pub fn system_includes(lang: Lang) -> Vec<String> {
+    let (cc, std, x) = if lang == Lang::C { ("gcc", "c11", "c") } else { ("g++", "c++11", "c++") };
+    let out = Command::new(cc).args([&format!("-std={std}"), "-E", "-x", x, "-", "-v"]).stdin(Stdio::null()).output();
+    let Ok(out) = out else { return vec![] };
+    let err = String::from_utf8_lossy(&out.stderr);
+    let mut dirs = Vec::new();
+    let mut on = false;
+    for l in err.lines() {
+        if l.starts_with("#include <...>") {
+            on = true;
+        } else if l.starts_with("End of search list") {
+            break;
+        } else if on {
+            dirs.push(l.trim().to_string());
+        }
+    }
+    dirs
+}
+
+struct Ctx<'a> {
+    tree: &'a mut Tree,
+    parent: Option<usize>,
+    own: &'a HashSet<String>,
+    file_cache: HashMap<String, Option<String>>,
+    tu: CXTranslationUnit,
+    lhs_tokens: HashMap<usize, usize>,
+}
+
+const UNARY_PREFIX: &[&str] = &["*", "&", "++", "--", "-", "!", "~", "+"];
+
+unsafe fn tokens(tu: CXTranslationUnit, range: CXSourceRange) -> Vec<String> {
+    let mut toks: *mut CXToken = ptr::null_mut();
+    let mut n: c_uint = 0;
+    clang_tokenize(tu, range, &mut toks, &mut n);
+    let out = (0..n as usize).map(|i| cx(clang_getTokenSpelling(tu, *toks.add(i)))).collect();
+    if !toks.is_null() {
+        clang_disposeTokens(tu, toks, n);
+    }
+    out
+}
+
+extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> CXChildVisitResult {
+    // SAFETY: `data` is the `&mut Ctx` passed to clang_visitChildren below and outlives the traversal;
+    // all cursors come from the live translation unit in `ctx.tu`.
+    unsafe {
+        let ctx = &mut *(data as *mut Ctx);
+        let loc = clang_getCursorLocation(cursor);
+        let mut file: CXFile = ptr::null_mut();
+        let (mut line, mut col) = (0, 0);
+        // expansion location: code produced by a macro is attributed to where the macro is used
+        clang_getExpansionLocation(loc, &mut file, &mut line, &mut col, ptr::null_mut());
+        if file.is_null() {
+            return CXChildVisit_Continue;
+        }
+        let fname = cx(clang_getFileName(file));
+        let own = ctx.own;
+        let canon = ctx
+            .file_cache
+            .entry(fname)
+            .or_insert_with_key(|f| {
+                let c = std::fs::canonicalize(f).ok()?.to_string_lossy().into_owned();
+                own.contains(&c).then_some(c)
+            })
+            .clone();
+        let Some(file) = canon else { return CXChildVisit_Continue };
+
+        let kind = cx(clang_getCursorKindSpelling(clang_getCursorKind(cursor)));
+        let mut node = Node { kind, spelling: cx(clang_getCursorSpelling(cursor)), line, col, file, ..Default::default() };
+        node.is_def = clang_isCursorDefinition(cursor) != 0;
+        if clang_isDeclaration(clang_getCursorKind(cursor)) != 0 {
+            node.usr = cx(clang_getCursorUSR(cursor));
+        }
+        if matches!(node.kind.as_str(), "DeclRefExpr" | "CallExpr" | "MemberRefExpr") {
+            let r = clang_getCursorReferenced(cursor);
+            if clang_Cursor_isNull(r) == 0 {
+                node.ref_usr = cx(clang_getCursorUSR(r));
+                node.ref_kind = cx(clang_getCursorKindSpelling(clang_getCursorKind(r)));
+            }
+        }
+        let is_binop = matches!(node.kind.as_str(), "BinaryOperator" | "CompoundAssignOperator");
+        let is_unop = node.kind == "UnaryOperator";
+        let idx = ctx.tree.nodes.len();
+        ctx.tree.nodes.push(node);
+        match ctx.parent {
+            Some(p) => {
+                if ctx.tree.nodes[p].children.is_empty()
+                    && matches!(ctx.tree.nodes[p].kind.as_str(), "BinaryOperator" | "CompoundAssignOperator")
+                {
+                    ctx.lhs_tokens.insert(p, tokens(ctx.tu, clang_getCursorExtent(cursor)).len());
+                }
+                ctx.tree.nodes[p].children.push(idx);
+            }
+            None => ctx.tree.roots.push(idx),
+        }
+        let saved = ctx.parent;
+        ctx.parent = Some(idx);
+        clang_visitChildren(cursor, visit, data);
+        ctx.parent = saved;
+
+        if is_binop || is_unop {
+            let toks = tokens(ctx.tu, clang_getCursorExtent(cursor));
+            let op = if is_unop {
+                match (toks.first(), toks.last()) {
+                    (Some(f), _) if UNARY_PREFIX.contains(&f.as_str()) => f.clone(),
+                    (_, Some(l)) => l.clone(),
+                    _ => "?".into(),
+                }
+            } else {
+                ctx.lhs_tokens.get(&idx).and_then(|n| toks.get(*n)).cloned().unwrap_or_else(|| "?".into())
+            };
+            ctx.tree.nodes[idx].op = op;
+        }
+        CXChildVisit_Continue
+    }
+}
+
+/// Parse `sources`; only cursors located in `own_files` (sources + the submission's headers) are kept.
+pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[String]) -> Tree {
+    let mut tree = Tree::default();
+    let own: HashSet<String> =
+        own_files.iter().filter_map(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
+    let mut args: Vec<String> = if lang == Lang::C {
+        vec!["-x".into(), "c".into(), "-std=c11".into()]
+    } else {
+        vec!["-x".into(), "c++".into(), "-std=c++11".into()]
+    };
+    args.extend(sys_inc.iter().map(|d| format!("-isystem{d}")));
+    // SAFETY: plain libclang C API usage; every index / translation unit created here is disposed
+    // before returning, and all pointers passed in outlive the calls that use them.
+    unsafe {
+        let index = clang_createIndex(0, 0);
+        for src in sources {
+            let mut a = args.clone();
+            if let Some(dir) = src.parent() {
+                a.push(format!("-I{}", dir.display()));
+            }
+            let cargs: Vec<CString> = a.iter().filter_map(|s| CString::new(s.as_str()).ok()).collect();
+            let cptrs: Vec<*const c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+            let Ok(cpath) = CString::new(src.to_string_lossy().as_bytes()) else { continue };
+            let tu = clang_parseTranslationUnit(
+                index,
+                cpath.as_ptr(),
+                cptrs.as_ptr(),
+                cptrs.len() as i32,
+                ptr::null_mut(),
+                0,
+                CXTranslationUnit_None,
+            );
+            if tu.is_null() {
+                tree.errors.push(format!("無法解析 {}", src.display()));
+                continue;
+            }
+            for i in 0..clang_getNumDiagnostics(tu) {
+                let d = clang_getDiagnostic(tu, i);
+                if clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error {
+                    tree.errors.push(cx(clang_formatDiagnostic(d, clang_defaultDiagnosticDisplayOptions())));
+                }
+                clang_disposeDiagnostic(d);
+            }
+            let mut ctx =
+                Ctx { tree: &mut tree, parent: None, own: &own, file_cache: HashMap::new(), tu, lhs_tokens: HashMap::new() };
+            clang_visitChildren(clang_getTranslationUnitCursor(tu), visit, &mut ctx as *mut Ctx as CXClientData);
+            clang_disposeTranslationUnit(tu);
+        }
+        clang_disposeIndex(index);
+    }
+    tree
+}
+
+// ------------------------------------------------------------------ derived helpers
+const TRANSPARENT: &[&str] = &["UnexposedExpr", "ParenExpr"];
+const DROPPED: &[&str] = &["TypeRef", "TemplateRef", "NamespaceRef", "OverloadedDeclRef", "UsingDirective"];
+pub const FUNC_KINDS: &[&str] = &["FunctionDecl", "CXXMethod", "FunctionTemplate", "CXXConstructor", "CXXDestructor"];
+
+impl Tree {
+    /// Indices of function definitions located in the submission's own files.
+    pub fn functions(&self) -> Vec<usize> {
+        (0..self.nodes.len()).filter(|&i| FUNC_KINDS.contains(&self.nodes[i].kind.as_str()) && self.nodes[i].is_def).collect()
+    }
+
+    pub fn user_func_usrs(&self) -> HashSet<&str> {
+        self.functions().into_iter().map(|i| self.nodes[i].usr.as_str()).filter(|u| !u.is_empty()).collect()
+    }
+
+    /// Children with transparent wrapper nodes (implicit casts, parentheses) flattened away.
+    pub fn eff_children(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &c in &self.nodes[i].children {
+            let k = self.nodes[c].kind.as_str();
+            if DROPPED.contains(&k) {
+                continue;
+            }
+            if TRANSPARENT.contains(&k) {
+                out.extend(self.eff_children(c));
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Skip transparent wrappers downwards.
+    pub fn peel(&self, mut i: usize) -> usize {
+        while TRANSPARENT.contains(&self.nodes[i].kind.as_str()) {
+            match self.eff_children(i).first() {
+                Some(&c) => i = c,
+                None => break,
+            }
+        }
+        i
+    }
+
+    /// Identifier- and literal-free label used for structural comparison.
+    pub fn label(&self, i: usize, user: &HashSet<&str>) -> String {
+        let n = &self.nodes[i];
+        match n.kind.as_str() {
+            "UnaryOperator" | "BinaryOperator" | "CompoundAssignOperator" => format!("{}{}", n.kind, n.op),
+            "CallExpr" => {
+                if user.contains(n.ref_usr.as_str()) { "CallExpr:user".into() } else { format!("CallExpr:{}", n.spelling) }
+            }
+            "DeclRefExpr" => "Ref".into(),
+            k => k.to_string(),
+        }
+    }
+
+    pub fn subtree(&self, i: usize, out: &mut Vec<usize>) {
+        out.push(i);
+        for &c in &self.nodes[i].children {
+            self.subtree(c, out);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AstFeatures {
+    /// root-to-node label paths of length <= 3 (sibling order is ignored -> robust to statement reordering)
+    pub paths: HashMap<u64, f64>,
+    /// hashes of whole subtrees with 4..=80 nodes (CloneDR-style)
+    pub subtrees: HashMap<u64, f64>,
+    pub n_nodes: usize,
+    pub n_funcs: usize,
+}
+
+pub fn features(tree: &Tree) -> AstFeatures {
+    let user = tree.user_func_usrs();
+    let mut f = AstFeatures::default();
+    fn go(t: &Tree, i: usize, user: &HashSet<&str>, stack: &mut Vec<String>, f: &mut AstFeatures) -> (u64, usize) {
+        stack.push(t.label(i, user));
+        f.n_nodes += 1;
+        let from = stack.len().saturating_sub(3);
+        *f.paths.entry(fnv(stack[from..].iter())).or_insert(0.0) += 1.0;
+        let mut size = 1;
+        let mut parts = vec![stack.last().unwrap().clone()];
+        for c in t.eff_children(i) {
+            let (h, s) = go(t, c, user, stack, f);
+            parts.push(format!("{h:x}"));
+            size += s;
+        }
+        stack.pop();
+        let h = fnv(parts.iter());
+        if (4..=80).contains(&size) {
+            *f.subtrees.entry(h).or_insert(0.0) += 1.0;
+        }
+        (h, size)
+    }
+    for func in tree.functions() {
+        f.n_funcs += 1;
+        go(tree, func, &user, &mut Vec::new(), &mut f);
+    }
+    f
+}
