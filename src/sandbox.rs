@@ -67,6 +67,10 @@ const BLOCK_SYSTEM: &[&str] = &[
     "keyctl",
     "add_key",
     "request_key",
+    // a ring does file and network I/O without the syscalls intercepted here
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
 ];
 const BLOCK_FS: &[&str] = &[
     "unlink",

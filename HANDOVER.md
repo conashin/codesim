@@ -117,6 +117,7 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - 雜湊：Python 用 blake2b，Rust 用 FNV-1a。Jaccard 類指標不受影響；Winnowing 取每個視窗中雜湊值最小者，選到的指紋不同，所以 `winnow`、`winnow_contain` 與指紋數和 Python 版不同（樣本上最大差 0.056／0.082）。
 - 剖析時 Rust 版另把 `call_weak_fn`（aarch64 啟動碼）排除在學生函式之外。
 - strace 的攔截清單每項加 `?` 前綴，容忍該架構不存在的 syscall（arm64 沒有 `fork`、`unlink` 等）。已在 x86_64 確認 strace 6.8 接受此語法；aarch64 已由 CI 實跑通過。
+- 攔截清單多了 `io_uring_setup` / `io_uring_enter` / `io_uring_register`：ring 能不經清單上的系統呼叫做檔案與網路 I/O，Python 版未攔截。
 
 - 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
 - `objdump` 改在沙箱內執行（Python 版在沙箱外）。
@@ -138,7 +139,6 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - lint（clang-tidy、cppcheck）仍以各自的預處理器讀原始檔。
 - glibc 的 C 巨集會帶進下標：只呼叫 `isdigit(c)` 的 C 程式被 R01 判違規（未與 Python 版比對）。
 - `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
-- `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。
 - `--allow-threads` 放行 `clone`，等同也放行 `fork`。
 - aarch64 只在 CI（`ubuntu-24.04-arm`）實跑過。
 - libclang 版本：開發環境為 LLVM 18。運算子符號靠 `clang_tokenize` 取得，巨集內的運算子可能取到 `?`。
