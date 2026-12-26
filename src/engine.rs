@@ -12,7 +12,7 @@ use crate::sandbox::{Build, Limits, Sandbox, SandboxInfo};
 use crate::static_sim::{build_profile, cohort_idf, default_features, static_similarity, Region, StaticProfile};
 use crate::trace::{self, BehaviourProfile, Event};
 use crate::util::{count_map, fnv, weighted_jaccard};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +59,7 @@ pub struct Options {
     pub lint: bool,
     pub static_only: bool,
     pub allow_threads: bool,
+    pub allow_unprivileged: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -559,6 +560,12 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     for note in &sb.info.notes {
         log(format!("      注意：{note}"));
     }
+    // fail closed: without privilege drop an `#include` reads whatever the caller can read
+    ensure!(
+        sb.info.privdrop || opts.allow_unprivileged,
+        "無法降權執行（需以 root 啟動，且系統有 nobody 與 setpriv），提交可讀取執行者能讀的任何檔案。\n\
+         請改以 root 執行；若確定所有提交都可信任，加上 --allow-unprivileged"
+    );
 
     let built = pool.install(|| subs.par_iter().map(|s| build_one(&sb, s)).collect::<Result<Vec<_>>>())?;
     let n_ok = built.iter().filter(|b| b.build.ok).count();

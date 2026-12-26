@@ -57,12 +57,15 @@ struct Cli {
     /// 不執行 lint
     #[arg(long)]
     no_lint: bool,
-    /// 只編譯與靜態分析，不執行受測程式（不需要 root）
+    /// 只編譯與靜態分析，不執行受測程式
     #[arg(long)]
     static_only: bool,
     /// 允許 clone/clone3（多執行緒作業才需要）
     #[arg(long)]
     allow_threads: bool,
+    /// 無法降權（非 root）時仍然執行；提交可讀取執行者的檔案，僅限可信任的提交
+    #[arg(long)]
+    allow_unprivileged: bool,
 }
 
 fn options(cli: &Cli) -> Result<engine::Options> {
@@ -81,6 +84,7 @@ fn options(cli: &Cli) -> Result<engine::Options> {
         lint: !cli.no_lint,
         static_only: cli.static_only,
         allow_threads: cli.allow_threads,
+        allow_unprivileged: cli.allow_unprivileged,
     })
 }
 

@@ -17,7 +17,7 @@
 
 ## 3. 現況
 
-CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；完整沙箱流程已以 root 在 x86_64 實跑（aarch64 未測）。
+CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；完整沙箱流程已以 root 在 x86_64 與 aarch64（CI）實跑。
 
 | 檔案 | 狀態 | 說明 |
 |---|---|---|
@@ -54,9 +54,11 @@ CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 ro
 ```
 codesim <submissions> [--tests DIR] [--rules FILE] [--out report.xlsx] [--json summary.json]
         [--jobs N] [--cpu 2] [--wall 6] [--mem 512] [--mutate 3]
-        [--no-valgrind] [--no-lint] [--static-only] [--allow-threads]
+        [--no-valgrind] [--no-lint] [--static-only] [--allow-threads] [--allow-unprivileged]
 ```
-`--static-only`：只編譯（沙箱內）、AST、PDG、lint、靜態相似度，不執行學生程式；不需要 root。
+`--static-only`：只編譯（沙箱內）、AST、PDG、lint、靜態相似度，不執行學生程式。
+
+無法降權時（非 root，或缺 `nobody` / `setpriv`）預設拒絕執行；`--allow-unprivileged` 放行，僅限可信任的提交。
 
 ### 指標與預設權重
 靜態（加權平均，缺項自動略過）：`text` 0.05、`token_ngram` 0.10、`winnow` 0.15、`gst` 0.20、`feature` 0.05、`asm` 0.15、`ast_path` 0.10、`ast_subtree` 0.05、`pdg` 0.15。
@@ -91,7 +93,7 @@ codesim <submissions> [--tests DIR] [--rules FILE] [--out report.xlsx] [--json s
 | `lint-rust` | `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` |
 | `secrets` | gitleaks 掃描完整歷史（`fetch-depth: 0`） |
 | `build-test`（matrix） | `ubuntu-24.04`（x86_64）與 `ubuntu-24.04-arm`（aarch64）：安裝 `g++ strace valgrind binutils clang-tidy cppcheck libclang-dev`，`cargo test`，`cargo build --release`，上傳執行檔 artifact |
-| `selfcheck-static` | 同 matrix：不用 sudo 跑 `--static-only --json`，用 `jq` 斷言 AST 規則與 lint 結果 |
+| `selfcheck-static` | 同 matrix：不用 sudo 跑 `--static-only --allow-unprivileged --json`，用 `jq` 斷言 AST 規則與 lint 結果 |
 | `selfcheck-sandbox` | 同 matrix：`sudo` 跑完整流程，用 `jq` 斷言沙箱攔截與判定，上傳 `report.xlsx` |
 | `ci-gate` | `needs` 以上全部、`if: always()`；任何一個不是 `success` 就失敗。分支保護只需要求這一個 check |
 
@@ -118,10 +120,11 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 ## 8. 與 Python 版的差異（有意的）
 - 文字行相似度：Python 用 `difflib` 比率，Rust 用 `2·LCS/(n+m)`；數值會略有不同。
 - 雜湊：Python 用 blake2b，Rust 用 FNV-1a；不影響相似度。
-- strace 的攔截清單每項加 `?` 前綴，容忍該架構不存在的 syscall（arm64 沒有 `fork`、`unlink` 等）。已在 x86_64 確認 strace 6.8 接受此語法；**arm64 未測**。
+- strace 的攔截清單每項加 `?` 前綴，容忍該架構不存在的 syscall（arm64 沒有 `fork`、`unlink` 等）。已在 x86_64 確認 strace 6.8 接受此語法；aarch64 已由 CI 實跑通過。
 
 - 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
 - `objdump` 改在沙箱內執行（Python 版在沙箱外）。
+- 無法降權時預設拒絕執行（`--allow-unprivileged` 放行）；Python 版照常執行，提交可用 `#include` 讀到執行者的檔案。
 - **execve 攔截**：`strace` 的 `when=` 不計啟動受測程式的那次，Python 版的 `when=2+` 實際上放行第一次 exec。Rust 版執行時用 `1+`，valgrind 剖析的起點於啟動時實測（`/usr/bin/valgrind` 在部分發行版是 shell script）。
 - `strace --kill-on-exit`：追蹤器因任何原因結束時連同受測程式一起結束（含 `setsid` 脫離群組者）。
 - 嘗試 exec 的程式在 valgrind 下無法剖析（valgrind 不能從失敗的 execve 復原），沒有 `api` / `ir` 指標。

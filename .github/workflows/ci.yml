@@ -74,8 +74,9 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils clang-tidy cppcheck libclang-dev
       - run: cargo build --locked --release
+      # the samples are our own fixtures, so running them without privilege drop is acceptable here
       - name: 不用 sudo 做靜態分析
-        run: ./target/release/codesim samples/submissions --tests samples/tests --static-only --json "$RUNNER_TEMP/static.json"
+        run: ./target/release/codesim samples/submissions --tests samples/tests --static-only --allow-unprivileged --json "$RUNNER_TEMP/static.json"
       - name: 斷言 AST 規則與 lint 結果
         run: jq -r --argjson sandbox false -f ci/assert.jq "$RUNNER_TEMP/static.json"
 

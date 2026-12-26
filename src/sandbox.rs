@@ -319,8 +319,8 @@ impl Sandbox {
             info.notes.push("無法建立 network namespace：網路僅靠 syscall 攔截封鎖".into());
         }
         info.privdrop = is_root && probe(&["id", "nobody"]) && which("setpriv");
-        if !is_root {
-            info.notes.push("非 root 執行：受測程式與追蹤器同一使用者（建議在容器內以 root 啟動）".into());
+        if !info.privdrop {
+            info.notes.push("未降權：受測程式與執行者同一使用者，可讀取執行者能讀的任何檔案".into());
         }
         let mut blocked: Vec<&str> = if allow_threads {
             info.notes.push("允許執行緒：clone/clone3 不攔截".into());
