@@ -85,6 +85,7 @@ struct Ctx<'a> {
 
 const UNARY_PREFIX: &[&str] = &["*", "&", "++", "--", "-", "!", "~", "+"];
 
+// SAFETY contract: `tu` must be a live translation unit and `range` must belong to it.
 unsafe fn tokens(tu: CXTranslationUnit, range: CXSourceRange) -> Vec<String> {
     let mut toks: *mut CXToken = ptr::null_mut();
     let mut n: c_uint = 0;
@@ -211,12 +212,28 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
                 tree.errors.push(format!("無法解析 {}", src.display()));
                 continue;
             }
+            // libclang runs outside the sandbox: a message about any other file could quote content that
+            // the submission pulled in with #include, so only its own diagnostics are kept verbatim.
+            let mut outside = 0usize;
             for i in 0..clang_getNumDiagnostics(tu) {
                 let d = clang_getDiagnostic(tu, i);
                 if clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error {
-                    tree.errors.push(cx(clang_formatDiagnostic(d, clang_defaultDiagnosticDisplayOptions())));
+                    let mut file: CXFile = ptr::null_mut();
+                    let loc = clang_getDiagnosticLocation(d);
+                    clang_getExpansionLocation(loc, &mut file, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                    let foreign = !file.is_null()
+                        && !std::fs::canonicalize(cx(clang_getFileName(file)))
+                            .is_ok_and(|c| own.contains(c.to_string_lossy().as_ref()));
+                    if foreign {
+                        outside += 1;
+                    } else {
+                        tree.errors.push(cx(clang_formatDiagnostic(d, clang_defaultDiagnosticDisplayOptions())));
+                    }
                 }
                 clang_disposeDiagnostic(d);
+            }
+            if outside > 0 {
+                tree.errors.push(format!("另有 {outside} 個錯誤位於提交檔案以外（內容已省略）"));
             }
             let mut ctx = Ctx {
                 tree: &mut tree,
@@ -341,4 +358,27 @@ pub fn features(tree: &Tree) -> AstFeatures {
         go(tree, func, &user, &mut Vec::new(), &mut f);
     }
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_never_quote_other_files() {
+        if init().is_err() {
+            eprintln!("skipped: libclang is not available");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("codesim-ast-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (main, other) = (dir.join("main.cpp"), dir.join("other.txt"));
+        std::fs::write(&other, "FOREIGN_CONTENT x;\n").unwrap();
+        std::fs::write(&main, "#include \"other.txt\"\nint main() { return OWN_NAME; }\n").unwrap();
+        let tree = parse(&[main.as_path()], &[main.as_path()], Lang::Cpp, &[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let errors = tree.errors.join("\n");
+        assert!(!errors.contains("FOREIGN_CONTENT"), "{errors}");
+        assert!(errors.contains("OWN_NAME") && errors.contains("提交檔案以外"), "{errors}");
+    }
 }

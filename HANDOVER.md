@@ -17,7 +17,7 @@
 
 ## 3. 現況
 
-`cargo test`：10 個單元測試通過，全部模組可編譯。**尚無可執行的 CLI。**
+CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；**完整沙箱流程尚未實跑**。
 
 | 檔案 | 狀態 | 說明 |
 |---|---|---|
@@ -27,14 +27,14 @@
 | `src/trace.rs` | 完成，有測試 | strace 解析、syscall 抽象化、起始標記切除 |
 | `src/profile.rs` | 完成，有測試 | callgrind 解析（API 呼叫、指令數） |
 | `src/binsim.rs` | 完成，有測試 | objdump opcode n-gram；已處理 arm64 的 `bl` |
-| `src/sandbox.rs` | 已寫，**未實際執行過** | 由 Python 版逐段移植；需以 root 實跑驗證 |
-| `src/ast.rs` | 已寫，**未實際執行過** | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
-| `src/pdg.rs` | 已寫，**未實際執行過** | 簡化 PDG |
-| `src/rules.rs` | 已寫，**未實際執行過** | ast / regex / syscall / lint 四種規則 |
-| `src/lint.rs` | 解析器有測試，執行部分未跑過 | g++ 警告、clang-tidy、cppcheck |
-| `src/engine.rs` | **未寫** | 流程串接、變異測資、配對計分、判定 |
+| `src/sandbox.rs` | 部分實跑 | 建置與工具執行已跑過（非 root）；執行、strace、callgrind 未跑 |
+| `src/ast.rs` | 已實跑（x86_64、LLVM 18） | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
+| `src/pdg.rs` | 已實跑，缺測試 | 簡化 PDG |
+| `src/rules.rs` | 部分實跑，缺測試 | ast / regex 已跑過；syscall、lint 規則未跑 |
+| `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
+| `src/engine.rs` | static-only 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs` | **未寫** | Excel 輸出 |
-| `src/main.rs` | 只有佔位 | 需要 clap CLI |
+| `src/main.rs`、`src/summary.rs` | 完成 | clap CLI 與 `--json` 摘要 |
 | `.github/workflows/` | **未寫** | 見第 6 節 |
 | `README.md`、`LICENSE` | **未寫** | |
 
@@ -120,7 +120,13 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - 雜湊：Python 用 blake2b，Rust 用 FNV-1a；不影響相似度。
 - strace 的攔截清單每項加 `?` 前綴，容忍該架構不存在的 syscall（arm64 沒有 `fork`、`unlink` 等）。已在 x86_64 確認 strace 6.8 接受此語法；**arm64 未測**。
 
+- 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
+- `objdump` 改在沙箱內執行（Python 版在沙箱外）。
+- AST 沒有任何函式定義、PDG 沒有任何節點時視為缺項，不以空集合給 1.0。
+- AST 診斷訊息只保留提交自身檔案的內容。
+
 ## 9. 已知風險
+- **libclang 在主行程內解析學生檔案，不在沙箱裡**（完整模式為 root）。學生可用 `#include` 讓它讀任意檔案；診斷過濾只擋掉直接引述，根治需把解析移到沙箱內的子行程。
 - aarch64 從未實測：strace 輸出格式、callgrind、`constructor(101)` 標記、objdump 的 opcode 名稱都只在 x86_64 驗證過（且是 Python 版）。
 - libclang 版本：開發環境為 LLVM 18。運算子符號靠 `clang_tokenize` 取得，巨集內的運算子可能取到 `?`。
 - 沙箱不是 VM 等級的隔離；README 要寫明建議在容器內執行。
