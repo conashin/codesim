@@ -51,7 +51,10 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils clang-tidy cppcheck libclang-dev
+      # a test that would skip for lack of libclang or clang-tidy must fail here instead
       - run: cargo test --locked
+        env:
+          CODESIM_REQUIRE_TOOLS: "1"
       - run: cargo build --locked --release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -95,11 +98,13 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils clang-tidy cppcheck libclang-dev libreoffice-calc-nogui python3-openpyxl poppler-utils
       - run: cargo build --locked --release
-      - run: cargo test --locked --release --test sandbox --no-run
+      - run: cargo test --locked --release --test sandbox --test samples --no-run
       # nobody must be able to reach the probe directories under target/, or containment tests pass vacuously
       - run: chmod o+x "$HOME"
-      - name: 沙箱圍堵測試（root）
-        run: sudo -E env "PATH=$PATH" cargo test --locked --release --test sandbox -- --ignored
+      - name: 沙箱圍堵與樣本判定測試（root）
+        run: sudo -E env "PATH=$PATH" cargo test --locked --release --test sandbox --test samples -- --ignored
+        env:
+          CODESIM_REQUIRE_TOOLS: "1"
       - name: 完整流程（root）
         run: sudo "$PWD/target/release/codesim" samples/submissions --tests samples/tests --out "$RUNNER_TEMP/report.xlsx" --json "$RUNNER_TEMP/full.json"
       - name: 斷言沙箱攔截與判定

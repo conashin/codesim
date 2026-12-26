@@ -27,10 +27,10 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 | `src/trace.rs` | 完成，有測試 | strace 解析、syscall 抽象化、起始標記切除 |
 | `src/profile.rs` | 完成，有測試 | callgrind 解析（API 呼叫、指令數） |
 | `src/binsim.rs` | 完成，有測試 | objdump opcode n-gram；已處理 arm64 的 `bl` |
-| `src/sandbox.rs` | 已實跑 | 圍堵測試在 `tests/sandbox.rs`（`--ignored`，需 root） |
+| `src/sandbox.rs` | 已實跑 | 圍堵測試在 `tests/sandbox.rs`（`--ignored`，需 root）；樣本判定在 `tests/samples.rs`。缺 libclang 或 clang-tidy 時相關測試略過，CI 設 `CODESIM_REQUIRE_TOOLS` 使略過變成失敗 |
 | `src/ast.rs`、`src/astworker.rs` | 已實跑（x86_64、LLVM 18），在沙箱子行程解析 | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
-| `src/pdg.rs` | 已實跑，缺測試 | 簡化 PDG |
-| `src/rules.rs` | 已實跑，缺單元測試 | ast / regex / syscall / lint 四種皆跑過 |
+| `src/pdg.rs` | 完成，有測試 | 簡化 PDG |
+| `src/rules.rs` | 已實跑 | ast / regex / syscall / lint 四種皆跑過；R01 有片段測試，其餘由 `tests/samples.rs` 涵蓋 |
 | `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
 | `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |

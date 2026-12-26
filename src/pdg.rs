@@ -263,3 +263,56 @@ pub fn features(tree: &Tree) -> PdgFeatures {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::samples::*;
+    use crate::ast::snippet;
+    use crate::util::weighted_jaccard;
+
+    fn of(src: &str) -> Option<PdgFeatures> {
+        let mut out = None;
+        snippet(src, |tree, _| out = Some(features(tree)));
+        out
+    }
+
+    fn similarity(a: &str, b: &str) -> Option<f64> {
+        Some(weighted_jaccard(&of(a)?.edges, &of(b)?.edges))
+    }
+
+    #[test]
+    fn reordering_independent_statements_keeps_the_score_high() {
+        let Some(s) = similarity(SUM_PRODUCT, REORDERED) else { return };
+        assert!(s > 0.99, "{s}");
+    }
+
+    #[test]
+    fn renaming_is_invisible() {
+        let Some(s) = similarity(SUM_PRODUCT, RENAMED) else { return };
+        assert_eq!(s, 1.0);
+    }
+
+    #[test]
+    fn unrelated_dead_code_costs_little() {
+        let padded = SUM_PRODUCT.replace("    int sum = 0;", "    int unused = 42;\n    unused++;\n    int sum = 0;");
+        let Some(s) = similarity(SUM_PRODUCT, &padded) else { return };
+        assert!(s > 0.75 && s < 1.0, "{s}");
+    }
+
+    #[test]
+    fn unrelated_programs_score_low() {
+        let Some(s) = similarity(SUM_PRODUCT, UNRELATED) else { return };
+        assert!(s < 0.4, "{s}");
+    }
+
+    #[test]
+    fn edges_follow_data_and_control_dependence() {
+        let Some(dependent) = of("void f(int a) { int x = a; int y = x; if (y) a = 0; }") else { return };
+        let Some(independent) = of("void f(int a) { int x = 1; int y = 2; a = 0; }") else { return };
+        // x -> y and y -> predicate
+        assert!(dependent.n_data >= 2, "{}", dependent.n_data);
+        assert_eq!(independent.n_data, 0);
+        assert_eq!((dependent.n_ctrl, independent.n_ctrl), (1, 0));
+    }
+}

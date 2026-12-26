@@ -362,9 +362,154 @@ pub fn features(tree: &Tree) -> AstFeatures {
     f
 }
 
+/// Parse a C++ snippet of our own for tests (submissions are only ever parsed by the sandboxed
+/// worker). None = libclang is missing and the test should be skipped; CI sets
+/// `CODESIM_REQUIRE_TOOLS` so that a skip cannot pass unnoticed there.
+#[cfg(test)]
+pub(crate) fn snippet(src: &str, check: impl FnOnce(&Tree, &Path)) {
+    if let Err(e) = init() {
+        assert!(std::env::var_os("CODESIM_REQUIRE_TOOLS").is_none(), "libclang is required: {e}");
+        eprintln!("skipped: libclang is not available");
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("codesim-snippet-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.cpp");
+    std::fs::write(&main, src).unwrap();
+    let tree = parse(&[main.as_path()], &[main.as_path()], Lang::Cpp, &[]);
+    assert!(tree.errors.is_empty(), "snippet does not parse: {:?}", tree.errors);
+    check(&tree, &main);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) mod samples {
+    pub const SUM_PRODUCT: &str = "int f(int *v, int n) {
+    int sum = 0;
+    int prod = 1;
+    for (int i = 0; i < n; ++i) {
+        sum += *(v + i);
+        prod *= *(v + i);
+    }
+    return sum - prod;
+}";
+    /// SUM_PRODUCT with its independent statements swapped
+    pub const REORDERED: &str = "int f(int *v, int n) {
+    int prod = 1;
+    int sum = 0;
+    for (int i = 0; i < n; ++i) {
+        prod *= *(v + i);
+        sum += *(v + i);
+    }
+    return sum - prod;
+}";
+    /// SUM_PRODUCT with every identifier renamed
+    pub const RENAMED: &str = "int total(int *data, int count) {
+    int acc = 0;
+    int mul = 1;
+    for (int k = 0; k < count; ++k) {
+        acc += *(data + k);
+        mul *= *(data + k);
+    }
+    return acc - mul;
+}";
+    /// a different program of similar size
+    pub const UNRELATED: &str = "int gcd(int a, int b) {
+    if (b == 0) return a;
+    return gcd(b, a % b);
+}
+bool prime(int x) {
+    if (x < 2) return false;
+    int d = 2;
+    while (d * d <= x) {
+        if (x % d == 0) return false;
+        d++;
+    }
+    return true;
+}";
+}
+
 #[cfg(test)]
 mod tests {
+    use super::samples::*;
     use super::*;
+    use crate::util::weighted_jaccard;
+
+    /// (path similarity, subtree similarity)
+    fn compare(a: &str, b: &str) -> Option<(f64, f64)> {
+        let mut out = None;
+        snippet(a, |x, _| {
+            snippet(b, |y, _| {
+                let (x, y) = (features(x), features(y));
+                out = Some((weighted_jaccard(&x.paths, &y.paths), weighted_jaccard(&x.subtrees, &y.subtrees)));
+            })
+        });
+        out
+    }
+
+    #[test]
+    fn renaming_is_invisible() {
+        let Some((paths, subtrees)) = compare(SUM_PRODUCT, RENAMED) else { return };
+        assert_eq!((paths, subtrees), (1.0, 1.0));
+    }
+
+    #[test]
+    fn statement_order_does_not_change_paths() {
+        let Some((paths, subtrees)) = compare(SUM_PRODUCT, REORDERED) else { return };
+        assert_eq!(paths, 1.0);
+        // Whole-subtree hashes include the order of children, so every ancestor of a moved statement
+        // changes and only the untouched inner subtrees still match (about 0.38 for this small one).
+        let (_, other) = compare(SUM_PRODUCT, UNRELATED).unwrap();
+        assert!(subtrees > other && subtrees < 1.0, "reordered {subtrees}, unrelated {other}");
+    }
+
+    #[test]
+    fn unrelated_programs_score_low() {
+        let Some((paths, subtrees)) = compare(SUM_PRODUCT, UNRELATED) else { return };
+        assert!(paths < 0.5 && subtrees < 0.2, "paths {paths}, subtrees {subtrees}");
+    }
+
+    /// locations (line, column) reported by the default rule R01
+    fn r01(src: &str) -> Option<Vec<String>> {
+        let rules = crate::rules::load_rules(None).unwrap().0;
+        let rules: Vec<_> = rules.into_iter().filter(|r| r.id == "R01").collect();
+        let mut out = None;
+        snippet(src, |tree, file| {
+            let files = [file.to_path_buf()];
+            let input = crate::rules::StaticInput {
+                sub: "t",
+                lang: Lang::Cpp,
+                files: &files,
+                tree: Some(tree),
+                ast_unavailable: "",
+                diags: None,
+            };
+            let result = crate::rules::check_static(&input, &rules).unwrap().remove(0);
+            out = Some(result.hits.into_iter().map(|h| h.loc).collect());
+        });
+        out
+    }
+
+    #[test]
+    fn r01_catches_reversed_and_macro_subscripts() {
+        let src = "#define GET(a, i) a[i]
+int f(int *arr, int i) {
+    int x = arr[i];
+    int y = i[arr];
+    int z = GET(arr, i);
+    return x + y + z;
+}";
+        let Some(hits) = r01(src) else { return };
+        assert_eq!(hits, ["3:13", "4:13", "5:13"]);
+    }
+
+    #[test]
+    fn r01_accepts_pointer_arithmetic() {
+        let Some(hits) = r01("int f(int *arr, int i) { return *(arr + i) + *arr; }") else { return };
+        assert!(hits.is_empty(), "{hits:?}");
+    }
 
     #[test]
     fn diagnostics_never_quote_other_files() {

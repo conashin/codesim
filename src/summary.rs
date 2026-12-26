@@ -3,6 +3,7 @@ use crate::engine::{Analysis, PairResult, SubResult, DYN_W, STATIC_W, T_HIGH, T_
 use crate::engine::{W_DYNAMIC, W_STATIC};
 use crate::util::{count_map, truncate};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 
 fn weights(w: &[(&str, f64)]) -> Value {
     Value::Object(w.iter().map(|(k, v)| (k.to_string(), json!(v))).collect())
@@ -29,6 +30,8 @@ fn submission(a: &Analysis, s: &SubResult) -> Value {
     }
     let lint = s.diags.as_ref().map(|d| count_map(d.iter().map(|d| d.check.clone())));
     let blocked: usize = a.runs.iter().filter(|r| &r.sub == name).map(|r| r.blocked.len()).sum();
+    let blocked_syscalls: BTreeSet<&str> =
+        a.runs.iter().filter(|r| &r.sub == name).flat_map(|r| &r.blocked).map(|e| e.name.as_str()).collect();
     let tests: Map<String, Value> = a
         .runs
         .iter()
@@ -65,6 +68,7 @@ fn submission(a: &Analysis, s: &SubResult) -> Value {
         "pdg_ctrl_edges": s.pdg.as_ref().map(|x| x.n_ctrl),
         "opcodes": s.opcode_count,
         "blocked": blocked,
+        "blocked_syscalls": blocked_syscalls,
     })
 }
 
