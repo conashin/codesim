@@ -55,7 +55,7 @@ const API_NAMES: &str = "std cin cout cerr endl printf scanf puts gets getchar p
 realloc free memset memcpy strlen strcpy strcmp qsort sort stable_sort swap max min abs fabs sqrt pow vector \
 string map set unordered_map unordered_set pair make_pair queue stack deque priority_queue push_back pop_back \
 emplace_back push pop front back top begin end size empty insert erase find count clear resize reverse \
-accumulate lower_bound upper_bound getline ios sync_with_stdio tie main print input range len str list dict \
+accumulate lower_bound upper_bound getline ios sync_with_stdio tie main print input range len int float str list dict \
 tuple sorted sum split join append extend sys stdin readline enumerate zip open exit";
 
 fn word_set(s: &'static str) -> HashSet<&'static str> {
@@ -355,6 +355,14 @@ mod tests {
         let n: Vec<String> = tokenize(&c, Lang::Cpp).into_iter().map(|t| t.norm).collect();
         assert_eq!(n[..5], ["INTT", "ID", "=", "N", ";"]);
         assert!(n.contains(&"S".to_string()));
+    }
+
+    #[test]
+    fn python_builtins_are_kept() {
+        let norm = |src, lang| tokenize(src, lang).into_iter().map(|t| t.norm).collect::<Vec<_>>();
+        assert_eq!(norm("x = int(float(y))", Lang::Python), ["ID", "=", "int", "(", "float", "(", "ID", ")", ")"]);
+        // in C and C++ the same words are still folded into type classes
+        assert_eq!(norm("int x; float y;", Lang::Cpp), ["INTT", "ID", ";", "FLT", "ID", ";"]);
     }
 
     #[test]
