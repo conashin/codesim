@@ -138,7 +138,8 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - 用 `##` / `#` 把系統標頭巨集組成名稱（如 `XCAT(SEL_, INT_MAX)`），g++ 與 libclang 的展開仍會不同，可藏住程式碼（已實測）。
 - lint（clang-tidy、cppcheck）仍以各自的預處理器讀原始檔。
 - glibc 的 C 巨集會帶進下標：只呼叫 `isdigit(c)` 的 C 程式被 R01 判違規（未與 Python 版比對）。
-- `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
+- CPU 上限只設在受測程式上（父行程以受測程式的使用者身分執行 `prlimit --pid`，不需 `CAP_SYS_RESOURCE`），但追蹤造成的停頓本身仍計入受測程式（每次系統呼叫約 20 µs），牆鐘上限也照算：系統呼叫極多的程式（預設上限下約十幾萬次）仍會超時。無法這樣設定時退回舊行為並在報告註明。不可改用 `prlimit` 指令啟動：多出的 `execve` 會讓 `when=` 計數放行新執行緒的第一次 exec。
+- 追蹤檔受 `fsize` 上限（64 MB）約束：帶大型參數的系統呼叫極多時 `strace` 被 `SIGXFSZ` 終止，判為 RE。
 - `--allow-threads` 放行 `clone`，等同也放行 `fork`。
 - aarch64 只在 CI（`ubuntu-24.04-arm`）實跑過。
 - libclang 版本：開發環境為 LLVM 18。運算子符號靠 `clang_tokenize` 取得，巨集內的運算子可能取到 `?`。

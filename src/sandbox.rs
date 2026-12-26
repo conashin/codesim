@@ -1,7 +1,8 @@
 //! Sandbox: compile & run untrusted submissions with syscall interception.
 //!
 //! Layers (each is used when the host supports it, and reported in the Excel '設定' sheet):
-//!  1. rlimits      CPU time, address space, output file size, open files, no core dumps
+//!  1. rlimits      CPU time, address space, output file size, open files, no core dumps; under
+//!     strace the CPU limit is set on the tracees only, so tracing does not use it up
 //!  2. wall clock   timeout; the whole process group is killed
 //!  3. namespaces   `unshare -n -i -m`: empty network namespace, private IPC, private mount namespace
 //!     where /tmp, /var/tmp and /dev/shm are replaced by throw-away tmpfs
@@ -11,6 +12,7 @@
 //!  6. filesystem   fresh working directory per run; trace files live where the tracee cannot reach
 use crate::lang::{Lang, Submission};
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -25,6 +27,9 @@ pub const C_STD: &str = "c11";
 /// Link the same shared libraries into every program so the loader start-up is uniform.
 pub const LINK_UNIFORM: &[&str] = &["-Wl,--no-as-needed", "-lstdc++", "-lm", "-Wl,--as-needed"];
 const LINK_UNIFORM_C: &[&str] = &["-Wl,--no-as-needed", "-lm", "-Wl,--as-needed"];
+
+/// uid and gid of `nobody`
+const NOBODY: u32 = 65534;
 
 const BLOCK_PROCESS: &[&str] = &["fork", "vfork", "clone", "clone3"];
 const BLOCK_NETWORK: &[&str] = &[
@@ -172,6 +177,8 @@ pub struct Sandbox {
     pub info: SandboxInfo,
     ns_prefix: Vec<String>,
     kill_on_exit: bool,
+    /// the tracees' CPU limit can be set from outside, leaving strace out of it
+    tracee_limit: bool,
     /// first execve to refuse under valgrind (None: profiling is not possible here)
     valgrind_exec_from: Option<u32>,
     counter: AtomicUsize,
@@ -263,6 +270,63 @@ struct ExecSpec<'a> {
     cpu_sec: u64,
     mem_mb: u64,
     fsize_mb: u64,
+    /// `cmd` runs strace, so `cpu_sec` is meant for its tracees and not for strace itself
+    traced: bool,
+}
+
+/// Lower the CPU limit of another process. `prlimit` runs as that process's user, which is all it
+/// takes; reaching another user's process needs CAP_SYS_RESOURCE, which containers often lack.
+fn limit_cpu(pid: u32, secs: u64, user: Option<u32>) -> bool {
+    let mut c = Command::new("prlimit");
+    c.arg(format!("--pid={pid}")).arg(format!("--cpu={secs}:{}", secs + 1));
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(u) = user {
+        c.uid(u).gid(u);
+    }
+    c.status().is_ok_and(|s| s.success())
+}
+
+fn real_uid(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_ascii_whitespace().next()?.parse().ok()
+}
+
+fn children(pid: u32) -> Vec<u32> {
+    let list = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+    list.split_ascii_whitespace().filter_map(|c| c.parse().ok()).collect()
+}
+
+/// Apply the CPU limit to every tracee below `root` that does not have it yet. `root` is strace (or
+/// becomes strace through a chain of execs), and it is single-threaded. A child that has not yet
+/// switched to the tracee's user is picked up on a later call.
+fn limit_tracees(root: u32, secs: u64, user: Option<u32>, done: &mut HashSet<u32>) {
+    let tracee_uid = user.or_else(|| real_uid(std::process::id()));
+    let mut todo = children(root);
+    while let Some(pid) = todo.pop() {
+        if !done.contains(&pid) && real_uid(pid) == tracee_uid {
+            limit_cpu(pid, secs, user);
+            done.insert(pid);
+        }
+        todo.extend(children(pid));
+    }
+}
+
+/// Whether the limit of a sandboxed process can be set from outside on this host.
+fn can_limit_from_outside(user: Option<u32>) -> bool {
+    let own = std::process::id();
+    if !Path::new(&format!("/proc/{own}/task/{own}/children")).exists() {
+        return false;
+    }
+    let mut c = Command::new("sleep");
+    c.arg("5");
+    if let Some(u) = user {
+        c.uid(u).gid(u);
+    }
+    let Ok(mut child) = c.spawn() else { return false };
+    let ok = limit_cpu(child.id(), 1, user);
+    let _ = child.kill();
+    let _ = child.wait();
+    ok
 }
 
 impl Sandbox {
@@ -326,6 +390,11 @@ impl Sandbox {
         if !info.privdrop {
             info.notes.push("未降權：受測程式與執行者同一使用者，可讀取執行者能讀的任何檔案".into());
         }
+        let tracee_limit = info.strace && can_limit_from_outside(info.privdrop.then_some(NOBODY));
+        if info.strace && !tracee_limit {
+            info.notes
+                .push("無法從外部設定受測程式的 CPU 上限：strace 一併受限，系統呼叫極多的程式可能被誤判超時".into());
+        }
         let mut blocked: Vec<&str> = if allow_threads {
             info.notes.push("允許執行緒：clone/clone3 不攔截".into());
             vec!["fork", "vfork"]
@@ -345,6 +414,7 @@ impl Sandbox {
             info,
             ns_prefix,
             kill_on_exit,
+            tracee_limit,
             valgrind_exec_from,
             counter: AtomicUsize::new(1),
         })
@@ -377,7 +447,9 @@ impl Sandbox {
             (e, _, _) => e.map(File::create).transpose()?,
         };
         c.stdout(out.map_or_else(Stdio::null, Stdio::from)).stderr(err.map_or_else(Stdio::null, Stdio::from));
-        let (cpu, mem, fsz, nofile) = (s.cpu_sec, s.mem_mb << 20, s.fsize_mb << 20, self.limits.nofile);
+        let from_outside = s.traced && self.tracee_limit;
+        let cpu = if from_outside { s.cpu_sec.max(s.wall_sec.ceil() as u64 + 1) } else { s.cpu_sec };
+        let (mem, fsz, nofile) = (s.mem_mb << 20, s.fsize_mb << 20, self.limits.nofile);
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             c.pre_exec(move || {
@@ -397,7 +469,10 @@ impl Sandbox {
         let t0 = Instant::now();
         let mut child = c.spawn().with_context(|| format!("無法啟動 {}", s.cmd[0]))?;
         let deadline = t0 + Duration::from_secs_f64(s.wall_sec);
+        // tracees inherit strace's limit and are then lowered to their own; strace, being
+        // single-threaded, cannot reach the outer one before the wall clock ends the run
         let mut timed_out = false;
+        let mut limited = HashSet::new();
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -408,9 +483,17 @@ impl Sandbox {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 break child.wait()?;
             }
+            if from_outside {
+                limit_tracees(child.id(), s.cpu_sec, self.tracee_user(), &mut limited);
+            }
             std::thread::sleep(Duration::from_millis(3));
         };
         Ok((status.code(), status.signal(), timed_out, t0.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// The user the tracees run as, when it is not our own.
+    fn tracee_user(&self) -> Option<u32> {
+        self.info.privdrop.then_some(NOBODY)
     }
 
     fn drop_priv(&self) -> Vec<String> {
@@ -449,6 +532,7 @@ impl Sandbox {
             cpu_sec: wall_sec as u64,
             mem_mb: 4096,
             fsize_mb: 256,
+            traced: false,
         };
         let rc = match self.exec(&spec) {
             Ok((code, _, false, _)) => code,
@@ -589,6 +673,7 @@ impl Sandbox {
             cpu_sec: lim.cpu_sec,
             mem_mb: lim.mem_mb + 64,
             fsize_mb: lim.fsize_mb,
+            traced: trace.is_some(),
         };
         let (code, sig, timed_out, wall_ms) = self.exec(&spec)?;
         let mut stdout = Vec::new();
@@ -638,6 +723,7 @@ impl Sandbox {
             cpu_sec: self.limits.cpu_sec * 15,
             mem_mb: 8192,
             fsize_mb: self.limits.fsize_mb,
+            traced: true,
         };
         self.exec(&spec)?;
         let out = self.root.join(format!("cg_{}_{seq}.out", safe(tag)));
