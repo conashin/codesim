@@ -187,13 +187,17 @@ fn ast_parser_cannot_read_root_only_files() {
     let secret = d.join("secret.txt");
     fs::write(&secret, "ROOT_ONLY_MARKER x;\n").unwrap();
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
-    // only libclang defines __clang__, so g++ compiles this and only the AST parser opens the file;
-    // the second include would surface the content in a diagnostic of the submission's own file
-    let src = format!("#ifdef __clang__\n#include \"{0}\"\n#endif\nint main(){{ return 0; }}\n", secret.display());
+    // only libclang defines __clang__, so g++ compiles this and only the AST parser tries the file;
+    // `#line` keeps the AST on the original source, where that branch still exists
+    let src =
+        format!("#line 1\n#ifdef __clang__\n#include \"{0}\"\n#endif\nint main(){{ return 0; }}\n", secret.display());
     let v = run("ast-secret-run", &[("a", &src), ("b", &src)], &["--static-only"]);
     let text = v.to_string();
     assert!(!text.contains("ROOT_ONLY_MARKER"), "{text}");
     assert_eq!(v["libclang"], "ok");
+    // proof that the parser got as far as opening the file
+    let note = v["submissions"]["a"]["rules"]["R01"]["note"].as_str().unwrap_or("");
+    assert!(note.contains("Permission denied"), "{note}");
     fs::remove_dir_all(&d).unwrap();
 }
 
@@ -201,7 +205,7 @@ fn ast_parser_cannot_read_root_only_files() {
 #[ignore = "needs root"]
 fn hostile_sources_only_disable_their_own_ast() {
     let deep = format!("int main(){{ return {}0; }}\n", "1+".repeat(20_000));
-    let zero = "#ifdef __clang__\n#include \"/dev/zero\"\n#endif\nint main(){ return 0; }\n";
+    let zero = "#line 1\n#ifdef __clang__\n#include \"/dev/zero\"\n#endif\nint main(){ return 0; }\n";
     let plain = "int main(){ return 0; }\n";
     let v = run("hostile", &[("deep", &deep), ("zero", zero), ("plain", plain)], &["--static-only"]);
     for sub in ["deep", "zero"] {

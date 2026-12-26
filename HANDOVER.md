@@ -130,9 +130,13 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - AST 沒有任何函式定義、PDG 沒有任何節點時視為缺項，不以空集合給 1.0。
 - AST 診斷訊息只保留提交自身檔案的內容。
 - libclang 改在沙箱內的子行程執行（`codesim __ast-worker`，無網路、`nobody`、rlimit），主行程不載入 libclang；Python 版在主行程內解析。樹超過 2000 層或整份解析失敗時，AST 規則回報「無法分析」。
+- libclang 解析的是 g++ 預處理後的副本（`preprocess.rs`），Python 版直接解析原始檔：第一段由 `g++ -E` 決定條件分支，第二段展開提交自身的巨集；系統標頭的巨集仍交給 libclang。行號與原始檔一致，欄號可能略有出入。
+- 提交含 `#line` 或行標記指示詞、原始字串內含行標記樣式、或同一行在多次引入間展開不同時，只有「禁止且已發現」的 AST 違規照常回報，其餘一律「無法分析」。
 
 ## 9. 已知風險
-- libclang 定義 `__clang__` 而 g++ 不定義：學生可用 `#ifndef __clang__` 把程式碼藏過 AST 規則與 AST/PDG 比對（Python 版亦同）。可考慮加一條禁止 `__clang__` 的 regex 規則。
+- 用 `##` / `#` 把系統標頭巨集組成名稱（如 `XCAT(SEL_, INT_MAX)`），g++ 與 libclang 的展開仍會不同，可藏住程式碼（已實測）。
+- lint（clang-tidy、cppcheck）仍以各自的預處理器讀原始檔。
+- glibc 的 C 巨集會帶進下標：只呼叫 `isdigit(c)` 的 C 程式被 R01 判違規（未與 Python 版比對）。
 - CPU 上限只設在受測程式上（父行程以受測程式的使用者身分執行 `prlimit --pid`，不需 `CAP_SYS_RESOURCE`），但追蹤造成的停頓本身仍計入受測程式（每次系統呼叫約 20 µs），牆鐘上限也照算：系統呼叫極多的程式（預設上限下約十幾萬次）仍會超時。無法這樣設定時退回舊行為並在報告註明。不可改用 `prlimit` 指令啟動：多出的 `execve` 會讓 `when=` 計數放行新執行緒的第一次 exec。
 - 追蹤檔受 `fsize` 上限（64 MB）約束：帶大型參數的系統呼叫極多時 `strace` 被 `SIGXFSZ` 終止，判為 RE。
 - `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。

@@ -2,11 +2,13 @@
 mod ast;
 mod astworker;
 mod binsim;
+mod directives;
 mod engine;
 mod lang;
 mod lint;
 mod methods;
 mod pdg;
+mod preprocess;
 mod profile;
 mod report;
 mod rules;

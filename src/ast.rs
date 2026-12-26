@@ -494,6 +494,7 @@ mod tests {
                 files: &files,
                 tree: Some(tree),
                 ast_unavailable: "",
+                ast_unverified: None,
                 diags: None,
             };
             let result = crate::rules::check_static(&input, &rules).unwrap().remove(0);

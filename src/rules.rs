@@ -214,6 +214,8 @@ pub struct StaticInput<'a> {
     /// None = libclang unavailable or not a C/C++ submission
     pub tree: Option<&'a Tree>,
     pub ast_unavailable: &'a str,
+    /// why the tree may miss code that g++ compiles; such a tree cannot clear a rule
+    pub ast_unverified: Option<&'a str>,
     pub diags: Option<&'a [Diag]>,
 }
 
@@ -228,12 +230,23 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
             "ast" => match inp.tree {
                 None => out.push(skip(inp.sub, rule, "無法分析", inp.ast_unavailable)),
                 Some(tree) => {
-                    let note = if tree.errors.is_empty() {
+                    let mut note = if tree.errors.is_empty() {
                         String::new()
                     } else {
                         format!("AST 解析錯誤: {}", truncate(&tree.errors[..tree.errors.len().min(2)].join("; "), 200))
                     };
-                    out.push(judge(inp.sub, rule, ast_hits(rule, tree)?, note));
+                    if let Some(why) = inp.ast_unverified {
+                        if !note.is_empty() {
+                            note.push('；');
+                        }
+                        note.push_str(why);
+                    }
+                    let mut result = judge(inp.sub, rule, ast_hits(rule, tree)?, note);
+                    // only a forbidden construct that was actually seen still stands
+                    if inp.ast_unverified.is_some() && !(result.status == "違規" && rule.action == "forbid") {
+                        result.status = "無法分析".into();
+                    }
+                    out.push(result);
                 }
             },
             "regex" => {
