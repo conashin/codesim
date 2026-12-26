@@ -139,6 +139,15 @@ pub struct Build {
     pub exe: String,
     /// sources relative to `dir`
     pub rel_sources: Vec<String>,
+    /// every submission file copied into `dir`
+    pub files: Vec<CopiedFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopiedFile {
+    pub copy: PathBuf,
+    pub original: PathBuf,
+    pub is_source: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -346,12 +355,6 @@ impl Sandbox {
     }
 
     fn exec(&self, s: &ExecSpec) -> Result<(Option<i32>, Option<i32>, bool, f64)> {
-        let open_out = |p: Option<&Path>| -> Result<Stdio> {
-            Ok(match p {
-                Some(p) => Stdio::from(File::create(p)?),
-                None => Stdio::null(),
-            })
-        };
         let mut c = Command::new(&s.cmd[0]);
         c.args(&s.cmd[1..])
             .current_dir(s.cwd)
@@ -363,9 +366,13 @@ impl Sandbox {
             .stdin(match s.stdin {
                 Some(p) => Stdio::from(File::open(p)?),
                 None => Stdio::null(),
-            })
-            .stdout(open_out(s.stdout)?)
-            .stderr(open_out(s.stderr)?);
+            });
+        let out = s.stdout.map(File::create).transpose()?;
+        let err = match (s.stderr, s.stdout, &out) {
+            (Some(e), Some(o), Some(f)) if e == o => Some(f.try_clone()?),
+            (e, _, _) => e.map(File::create).transpose()?,
+        };
+        c.stdout(out.map_or_else(Stdio::null, Stdio::from)).stderr(err.map_or_else(Stdio::null, Stdio::from));
         let (cpu, mem, fsz, nofile) = (s.cpu_sec, s.mem_mb << 20, s.fsize_mb << 20, self.limits.nofile);
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
@@ -411,7 +418,18 @@ impl Sandbox {
     }
 
     /// Run a compiler / linter on untrusted sources: no network, unprivileged, resource-limited.
+    /// Returns (exit code, stdout and stderr interleaved).
     pub fn run_tool(&self, cmd: &[&str], cwd: &Path, wall_sec: f64) -> (Option<i32>, String) {
+        let (rc, out) = self.tool(cmd, cwd, wall_sec, true);
+        (rc, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Like `run_tool`, but returns stdout only (for tools whose output is parsed as data).
+    pub fn run_capture(&self, cmd: &[&str], cwd: &Path, wall_sec: f64) -> (Option<i32>, Vec<u8>) {
+        self.tool(cmd, cwd, wall_sec, false)
+    }
+
+    fn tool(&self, cmd: &[&str], cwd: &Path, wall_sec: f64, with_stderr: bool) -> (Option<i32>, Vec<u8>) {
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
         let log = self.root.join(format!("tool_{seq}.log"));
         let mut full = self.ns_prefix.clone();
@@ -422,7 +440,7 @@ impl Sandbox {
             cwd,
             stdin: None,
             stdout: Some(&log),
-            stderr: Some(&log),
+            stderr: with_stderr.then_some(&log),
             wall_sec,
             cpu_sec: wall_sec as u64,
             mem_mb: 4096,
@@ -432,7 +450,7 @@ impl Sandbox {
             Ok((code, _, false, _)) => code,
             _ => None,
         };
-        let out = String::from_utf8_lossy(&fs::read(&log).unwrap_or_default()).into_owned();
+        let out = fs::read(&log).unwrap_or_default();
         let _ = fs::remove_file(&log);
         (rc, out)
     }
@@ -440,6 +458,7 @@ impl Sandbox {
     pub fn build(&self, sub: &Submission) -> Result<Build> {
         let (d, _) = self.new_dir(&format!("build_{}", sub.name))?;
         let mut rel_sources = Vec::new();
+        let mut files = Vec::new();
         for (p, is_src) in sub.headers.iter().map(|p| (p, false)).chain(sub.sources.iter().map(|p| (p, true))) {
             let rel =
                 p.strip_prefix(&sub.base).map(Path::to_path_buf).unwrap_or_else(|_| p.file_name().unwrap().into());
@@ -450,11 +469,12 @@ impl Sandbox {
             }
             fs::copy(p, &dst)?;
             chmod(&dst, 0o644);
+            files.push(CopiedFile { copy: dst, original: p.clone(), is_source: is_src });
             if is_src {
                 rel_sources.push(rel.to_string_lossy().into_owned());
             }
         }
-        Ok(self.compile(sub.lang, d, rel_sources))
+        Ok(Build { files, ..self.compile(sub.lang, d, rel_sources) })
     }
 
     pub fn build_baseline(&self, lang: Lang) -> Result<Build> {
@@ -470,7 +490,8 @@ impl Sandbox {
     }
 
     fn compile(&self, lang: Lang, d: PathBuf, rel_sources: Vec<String>) -> Build {
-        let mut b = Build { ok: false, dir: d.clone(), log: String::new(), exe: "prog".into(), rel_sources };
+        let mut b =
+            Build { ok: false, dir: d.clone(), log: String::new(), exe: "prog".into(), rel_sources, files: Vec::new() };
         let mut cmd: Vec<String> = Vec::new();
         match lang {
             Lang::Python => {

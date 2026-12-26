@@ -1,5 +1,5 @@
 //! Containment tests for the execution sandbox. They need root, strace and namespaces:
-//!   sudo -E cargo test --test sandbox -- --ignored
+//!   sudo -E cargo test --release --test sandbox -- --ignored
 //! Every probe prints "ok" only when the sandbox stopped what it tried to do.
 use serde_json::Value;
 use std::fs;
@@ -177,4 +177,36 @@ fn exec_is_refused_when_running_and_when_profiling() {
     assert_eq!(v["submissions"]["e2"]["callgrind"]["ok"], true, "profiling must work");
     assert!(!leak.exists(), "exec succeeded inside the sandbox");
     fs::remove_dir_all(&drop).unwrap();
+}
+
+#[test]
+#[ignore = "needs root"]
+fn ast_parser_cannot_read_root_only_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workdir("ast-secret");
+    let secret = d.join("secret.txt");
+    fs::write(&secret, "ROOT_ONLY_MARKER x;\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    // only libclang defines __clang__, so g++ compiles this and only the AST parser opens the file;
+    // the second include would surface the content in a diagnostic of the submission's own file
+    let src = format!("#ifdef __clang__\n#include \"{0}\"\n#endif\nint main(){{ return 0; }}\n", secret.display());
+    let v = run("ast-secret-run", &[("a", &src), ("b", &src)], &["--static-only"]);
+    let text = v.to_string();
+    assert!(!text.contains("ROOT_ONLY_MARKER"), "{text}");
+    assert_eq!(v["libclang"], "ok");
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+#[ignore = "needs root"]
+fn hostile_sources_only_disable_their_own_ast() {
+    let deep = format!("int main(){{ return {}0; }}\n", "1+".repeat(20_000));
+    let zero = "#ifdef __clang__\n#include \"/dev/zero\"\n#endif\nint main(){ return 0; }\n";
+    let plain = "int main(){ return 0; }\n";
+    let v = run("hostile", &[("deep", &deep), ("zero", zero), ("plain", plain)], &["--static-only"]);
+    for sub in ["deep", "zero"] {
+        assert!(v["submissions"][sub]["ast_nodes"].is_null(), "{sub}");
+        assert_eq!(v["submissions"][sub]["rules"]["R01"]["status"], "無法分析", "{sub}");
+    }
+    assert!(v["submissions"]["plain"]["ast_nodes"].as_u64().unwrap() > 0);
 }

@@ -13,6 +13,7 @@ C++11 作業的程式碼相似度檢查器，Rust 實作，**只支援 Linux（x
 - 受測程式是**不受信任的程式碼**：編譯、lint、執行一律經過 `sandbox.rs`（無網路 namespace、降權成 nobody、rlimit）。不得在沙箱外對學生檔案執行任何工具。
 - `unsafe` 只允許出現在 `sandbox.rs`（pre_exec、kill）與 `ast.rs`（libclang FFI），每個區塊都要有 `// SAFETY:` 說明。
 - libclang 以 `clang-sys` 的 `runtime` feature 在執行期載入，且**只在呼叫 `ast::init()` 的那條執行緒有效**：AST 解析一律在主執行緒循序做，不要丟進 rayon。
+- libclang 只在沙箱內的子行程載入（`astworker.rs`），主行程不得解析學生檔案；子行程回傳的樹視為不可信資料。
 - Excel 中寫入學生程式碼、regex、stderr 一律用 `write_string`，不可被當成公式。
 - 分數與判定在 Excel 內必須是公式（權重、門檻讀『設定』工作表），同時用 `set_result` 寫入 Rust 算出的值。
 - 行為要與 `reference/python/` 一致；有意的差異記在 `HANDOVER.md` 的「與 Python 版的差異」。

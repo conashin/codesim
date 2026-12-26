@@ -1,6 +1,7 @@
 //! Pipeline: discover -> static profiles -> sandbox build -> lint -> AST / PDG -> (run / trace /
 //! profile) -> rules -> pairwise similarity and verdicts.
 use crate::ast::{self, AstFeatures, Tree};
+use crate::astworker;
 use crate::binsim::{asm_similarity, opcode_grams, parse_objdump, OBJDUMP};
 use crate::lang::{discover, discover_tests, normalize_output, Lang, Submission, TestCase};
 use crate::lint::{self, Diag, LintTools};
@@ -287,18 +288,19 @@ fn build_one(sb: &Sandbox, sub: &Submission) -> Result<Built> {
     })
 }
 
-/// libclang is bound to the calling (main) thread, so this must never run on the rayon pool.
-fn parse_trees(subs: &[Submission], available: bool) -> Vec<Option<Tree>> {
-    let mut includes: HashMap<Lang, Vec<String>> = HashMap::new();
+/// One sandboxed libclang process per submission, started one after another from the main thread.
+/// Err holds why a submission has no tree.
+fn parse_trees(
+    parser: &mut Result<astworker::Parser>,
+    subs: &[Submission],
+    built: &[Built],
+) -> Vec<Result<Tree, String>> {
     subs.iter()
-        .map(|s| {
-            if !available || s.lang == Lang::Python {
-                return None;
-            }
-            let inc = includes.entry(s.lang).or_insert_with(|| ast::system_includes(s.lang));
-            let sources: Vec<_> = s.sources.iter().map(PathBuf::as_path).collect();
-            let own: Vec<_> = s.sources.iter().chain(&s.headers).map(PathBuf::as_path).collect();
-            Some(ast::parse(&sources, &own, s.lang, inc))
+        .zip(built)
+        .map(|(s, b)| match parser {
+            _ if s.lang == Lang::Python => Err("Python 不做 AST 分析".to_string()),
+            Err(e) => Err(format!("無法載入 libclang: {e:#}")),
+            Ok(p) => p.parse(s.lang, &b.build).map_err(|e| format!("{e:#}")),
         })
         .collect()
 }
@@ -572,12 +574,18 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             .collect()
     });
 
-    let libclang = ast::init();
+    let mut parser = astworker::Parser::new(&sb);
+    let libclang = parser.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
     if let Err(e) = &libclang {
         log(format!("      注意：無法載入 libclang（{e}），AST 規則、AST 與 PDG 相似度無法分析"));
     }
-    let trees = parse_trees(&subs, libclang.is_ok());
-    log(format!("[4/6] lint 與 AST: 解析 {} 份", trees.iter().flatten().count()));
+    let trees = parse_trees(&mut parser, &subs, &built);
+    for (s, t) in subs.iter().zip(&trees) {
+        if let (Err(e), Lang::Cpp | Lang::C, Ok(())) = (t, s.lang, &libclang) {
+            log(format!("      注意：{} 的 AST 無法分析：{e}", s.name));
+        }
+    }
+    log(format!("[4/6] lint 與 AST: 解析 {} 份", trees.iter().filter(|t| t.is_ok()).count()));
 
     let dynamic = if opts.static_only {
         log("[5/6] --static-only：不執行受測程式".into());
@@ -598,17 +606,12 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     let mut rule_results = Vec::new();
     for (i, s) in subs.iter().enumerate() {
         let files: Vec<PathBuf> = s.headers.iter().chain(&s.sources).cloned().collect();
-        let ast_unavailable = match &libclang {
-            _ if s.lang == Lang::Python => "Python 不做 AST 分析".to_string(),
-            Err(e) => format!("無法載入 libclang: {e}"),
-            Ok(()) => String::new(),
-        };
         let input = StaticInput {
             sub: &s.name,
             lang: s.lang,
             files: &files,
-            tree: trees[i].as_ref(),
-            ast_unavailable: &ast_unavailable,
+            tree: trees[i].as_ref().ok(),
+            ast_unavailable: trees[i].as_ref().err().map_or("", String::as_str),
             diags: diags[i].as_deref(),
         };
         rule_results.extend(check_static(&input, &rules)?);
@@ -624,6 +627,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         .zip(dynamic.behaviour)
         .map(|((((sub, built), tree), diags), behaviour)| {
             let profile = build_profile(sub.lang, &sub.read_all(), &features);
+            let tree = tree.ok();
             let ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
             let pdg = tree.as_ref().map(pdg::features).filter(|f| f.n_nodes > 0);
             SubResult {

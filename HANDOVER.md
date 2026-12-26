@@ -17,7 +17,7 @@
 
 ## 3. 現況
 
-CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；**完整沙箱流程尚未實跑**。
+CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 root 實跑 `samples/`；完整沙箱流程已以 root 在 x86_64 實跑（aarch64 未測）。
 
 | 檔案 | 狀態 | 說明 |
 |---|---|---|
@@ -27,12 +27,12 @@ CLI 可執行（`--json` 輸出；Excel 未寫）。`--static-only` 已以非 ro
 | `src/trace.rs` | 完成，有測試 | strace 解析、syscall 抽象化、起始標記切除 |
 | `src/profile.rs` | 完成，有測試 | callgrind 解析（API 呼叫、指令數） |
 | `src/binsim.rs` | 完成，有測試 | objdump opcode n-gram；已處理 arm64 的 `bl` |
-| `src/sandbox.rs` | 部分實跑 | 建置與工具執行已跑過（非 root）；執行、strace、callgrind 未跑 |
-| `src/ast.rs` | 已實跑（x86_64、LLVM 18） | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
+| `src/sandbox.rs` | 已實跑 | 圍堵測試在 `tests/sandbox.rs`（`--ignored`，需 root） |
+| `src/ast.rs`、`src/astworker.rs` | 已實跑（x86_64、LLVM 18），在沙箱子行程解析 | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
 | `src/pdg.rs` | 已實跑，缺測試 | 簡化 PDG |
-| `src/rules.rs` | 部分實跑，缺測試 | ast / regex 已跑過；syscall、lint 規則未跑 |
+| `src/rules.rs` | 已實跑，缺單元測試 | ast / regex / syscall / lint 四種皆跑過 |
 | `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
-| `src/engine.rs` | static-only 已實跑 | 流程串接、變異測資、配對計分、判定 |
+| `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs` | **未寫** | Excel 輸出 |
 | `src/main.rs`、`src/summary.rs` | 完成 | clap CLI 與 `--json` 摘要 |
 | `.github/workflows/` | **未寫** | 見第 6 節 |
@@ -127,9 +127,10 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - 嘗試 exec 的程式在 valgrind 下無法剖析（valgrind 不能從失敗的 execve 復原），沒有 `api` / `ir` 指標。
 - AST 沒有任何函式定義、PDG 沒有任何節點時視為缺項，不以空集合給 1.0。
 - AST 診斷訊息只保留提交自身檔案的內容。
+- libclang 改在沙箱內的子行程執行（`codesim __ast-worker`，無網路、`nobody`、rlimit），主行程不載入 libclang；Python 版在主行程內解析。樹超過 2000 層或整份解析失敗時，AST 規則回報「無法分析」。
 
 ## 9. 已知風險
-- **libclang 在主行程內解析學生檔案，不在沙箱裡**（完整模式為 root）。學生可用 `#include` 讓它讀任意檔案；診斷過濾只擋掉直接引述，根治需把解析移到沙箱內的子行程。
+- libclang 定義 `__clang__` 而 g++ 不定義：學生可用 `#ifndef __clang__` 把程式碼藏過 AST 規則與 AST/PDG 比對（Python 版亦同）。可考慮加一條禁止 `__clang__` 的 regex 規則。
 - `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
 - `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。
 - `--allow-threads` 放行 `clone`，等同也放行 `fork`。

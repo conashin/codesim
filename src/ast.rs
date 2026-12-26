@@ -2,9 +2,11 @@
 //!
 //! libclang is loaded at run time (dlopen), so the binary still starts when it is missing; AST
 //! rules, AST similarity and the PDG are then reported as "無法分析".
+//! Only the sandboxed worker (`astworker`) calls `parse` on submissions.
 use crate::lang::Lang;
 use crate::util::fnv;
 use clang_sys::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_uint};
@@ -12,7 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Node {
     /// clang kind spelling, e.g. `ArraySubscriptExpr`, `UnaryOperator`, `CallExpr`
     pub kind: String,
@@ -29,7 +31,7 @@ pub struct Node {
     pub is_def: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
@@ -212,8 +214,8 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
                 tree.errors.push(format!("無法解析 {}", src.display()));
                 continue;
             }
-            // libclang runs outside the sandbox: a message about any other file could quote content that
-            // the submission pulled in with #include, so only its own diagnostics are kept verbatim.
+            // A message about any other file could quote content that the submission pulled in with
+            // #include into the report, so only its own diagnostics are kept verbatim.
             let mut outside = 0usize;
             for i in 0..clang_getNumDiagnostics(tu) {
                 let d = clang_getDiagnostic(tu, i);

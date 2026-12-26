@@ -1,5 +1,6 @@
 //! codesim: code similarity checker for C++11 assignments (Linux only).
 mod ast;
+mod astworker;
 mod binsim;
 mod engine;
 mod lang;
@@ -84,6 +85,12 @@ fn options(cli: &Cli) -> Result<engine::Options> {
 }
 
 fn main() -> Result<()> {
+    // internal: the sandboxed libclang process (see astworker.rs)
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == astworker::SUBCOMMAND) {
+        let job = args.next().and_then(|a| a.into_string().ok()).unwrap_or_default();
+        return astworker::worker_main(&job);
+    }
     let cli = Cli::parse();
     if cli.out.is_some() {
         eprintln!("注意：Excel 輸出尚未實作，--out 會被忽略");
