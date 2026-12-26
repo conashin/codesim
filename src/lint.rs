@@ -55,7 +55,9 @@ pub fn parse_diagnostics(tool: &'static str, text: &str) -> Vec<Diag> {
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(c) = re.captures(line) else { continue };
-        let check = c.name("k").map_or_else(|| format!("{tool}:{}", &c["s"]), |k| k.as_str().trim_start_matches("-Werror=").to_string());
+        let check = c
+            .name("k")
+            .map_or_else(|| format!("{tool}:{}", &c["s"]), |k| k.as_str().trim_start_matches("-Werror=").to_string());
         let check = if check.starts_with('W') { format!("-{check}") } else { check };
         let d = Diag {
             tool,

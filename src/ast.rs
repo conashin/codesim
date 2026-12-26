@@ -122,7 +122,8 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
         let Some(file) = canon else { return CXChildVisit_Continue };
 
         let kind = cx(clang_getCursorKindSpelling(clang_getCursorKind(cursor)));
-        let mut node = Node { kind, spelling: cx(clang_getCursorSpelling(cursor)), line, col, file, ..Default::default() };
+        let mut node =
+            Node { kind, spelling: cx(clang_getCursorSpelling(cursor)), line, col, file, ..Default::default() };
         node.is_def = clang_isCursorDefinition(cursor) != 0;
         if clang_isDeclaration(clang_getCursorKind(cursor)) != 0 {
             node.usr = cx(clang_getCursorUSR(cursor));
@@ -174,8 +175,11 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
 /// Parse `sources`; only cursors located in `own_files` (sources + the submission's headers) are kept.
 pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[String]) -> Tree {
     let mut tree = Tree::default();
-    let own: HashSet<String> =
-        own_files.iter().filter_map(|p| std::fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().into_owned()).collect();
+    let own: HashSet<String> = own_files
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let mut args: Vec<String> = if lang == Lang::C {
         vec!["-x".into(), "c".into(), "-std=c11".into()]
     } else {
@@ -214,8 +218,14 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
                 }
                 clang_disposeDiagnostic(d);
             }
-            let mut ctx =
-                Ctx { tree: &mut tree, parent: None, own: &own, file_cache: HashMap::new(), tu, lhs_tokens: HashMap::new() };
+            let mut ctx = Ctx {
+                tree: &mut tree,
+                parent: None,
+                own: &own,
+                file_cache: HashMap::new(),
+                tu,
+                lhs_tokens: HashMap::new(),
+            };
             clang_visitChildren(clang_getTranslationUnitCursor(tu), visit, &mut ctx as *mut Ctx as CXClientData);
             clang_disposeTranslationUnit(tu);
         }
@@ -232,7 +242,9 @@ pub const FUNC_KINDS: &[&str] = &["FunctionDecl", "CXXMethod", "FunctionTemplate
 impl Tree {
     /// Indices of function definitions located in the submission's own files.
     pub fn functions(&self) -> Vec<usize> {
-        (0..self.nodes.len()).filter(|&i| FUNC_KINDS.contains(&self.nodes[i].kind.as_str()) && self.nodes[i].is_def).collect()
+        (0..self.nodes.len())
+            .filter(|&i| FUNC_KINDS.contains(&self.nodes[i].kind.as_str()) && self.nodes[i].is_def)
+            .collect()
     }
 
     pub fn user_func_usrs(&self) -> HashSet<&str> {
@@ -273,7 +285,11 @@ impl Tree {
         match n.kind.as_str() {
             "UnaryOperator" | "BinaryOperator" | "CompoundAssignOperator" => format!("{}{}", n.kind, n.op),
             "CallExpr" => {
-                if user.contains(n.ref_usr.as_str()) { "CallExpr:user".into() } else { format!("CallExpr:{}", n.spelling) }
+                if user.contains(n.ref_usr.as_str()) {
+                    "CallExpr:user".into()
+                } else {
+                    format!("CallExpr:{}", n.spelling)
+                }
             }
             "DeclRefExpr" => "Ref".into(),
             k => k.to_string(),

@@ -28,18 +28,69 @@ const LINK_UNIFORM_C: &[&str] = &["-Wl,--no-as-needed", "-lm", "-Wl,--as-needed"
 
 const BLOCK_PROCESS: &[&str] = &["fork", "vfork", "clone", "clone3"];
 const BLOCK_NETWORK: &[&str] = &[
-    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4", "sendto", "sendmsg", "recvfrom",
+    "socket",
+    "socketpair",
+    "connect",
+    "bind",
+    "listen",
+    "accept",
+    "accept4",
+    "sendto",
+    "sendmsg",
+    "recvfrom",
     "recvmsg",
 ];
 const BLOCK_SYSTEM: &[&str] = &[
-    "ptrace", "kill", "tkill", "tgkill", "mount", "umount2", "pivot_root", "chroot", "reboot", "setuid", "setgid",
-    "setreuid", "setregid", "setresuid", "setresgid", "init_module", "finit_module", "delete_module", "bpf",
-    "perf_event_open", "personality", "unshare", "setns", "keyctl", "add_key", "request_key",
+    "ptrace",
+    "kill",
+    "tkill",
+    "tgkill",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "chroot",
+    "reboot",
+    "setuid",
+    "setgid",
+    "setreuid",
+    "setregid",
+    "setresuid",
+    "setresgid",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "bpf",
+    "perf_event_open",
+    "personality",
+    "unshare",
+    "setns",
+    "keyctl",
+    "add_key",
+    "request_key",
 ];
 const BLOCK_FS: &[&str] = &[
-    "unlink", "unlinkat", "rename", "renameat", "renameat2", "rmdir", "mkdir", "mkdirat", "chmod", "fchmod",
-    "fchmodat", "chown", "fchown", "fchownat", "lchown", "link", "linkat", "symlink", "symlinkat", "truncate",
-    "mknod", "mknodat",
+    "unlink",
+    "unlinkat",
+    "rename",
+    "renameat",
+    "renameat2",
+    "rmdir",
+    "mkdir",
+    "mkdirat",
+    "chmod",
+    "fchmod",
+    "fchmodat",
+    "chown",
+    "fchown",
+    "fchownat",
+    "lchown",
+    "link",
+    "linkat",
+    "symlink",
+    "symlinkat",
+    "truncate",
+    "mknod",
+    "mknodat",
 ];
 
 /// Start-of-program marker: a constructor that runs after every shared-library initialiser and before
@@ -111,9 +162,7 @@ pub struct Sandbox {
 }
 
 pub fn which(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-        .unwrap_or(false)
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file())).unwrap_or(false)
 }
 
 fn probe(cmd: &[&str]) -> bool {
@@ -343,7 +392,8 @@ impl Sandbox {
         let (d, _) = self.new_dir(&format!("build_{}", sub.name))?;
         let mut rel_sources = Vec::new();
         for (p, is_src) in sub.headers.iter().map(|p| (p, false)).chain(sub.sources.iter().map(|p| (p, true))) {
-            let rel = p.strip_prefix(&sub.base).map(Path::to_path_buf).unwrap_or_else(|_| p.file_name().unwrap().into());
+            let rel =
+                p.strip_prefix(&sub.base).map(Path::to_path_buf).unwrap_or_else(|_| p.file_name().unwrap().into());
             let dst = d.join(&rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
@@ -393,7 +443,14 @@ impl Sandbox {
                 chmod(&d.join(MARKER_FILE), 0o644);
                 let (cc, std, link) =
                     if lang == Lang::Cpp { ("g++", CPP_STD, LINK_UNIFORM) } else { ("gcc", C_STD, LINK_UNIFORM_C) };
-                cmd.extend([cc.to_string(), format!("-std={std}"), "-O2".into(), "-pipe".into(), "-o".into(), "prog".into()]);
+                cmd.extend([
+                    cc.to_string(),
+                    format!("-std={std}"),
+                    "-O2".into(),
+                    "-pipe".into(),
+                    "-o".into(),
+                    "prog".into(),
+                ]);
                 cmd.extend(b.rel_sources.iter().cloned());
                 cmd.push(MARKER_FILE.into());
                 cmd.extend(link.iter().map(|s| s.to_string()));
@@ -473,11 +530,19 @@ impl Sandbox {
         chmod(&w.join("prog"), 0o755);
         let trace = self.trace_dir.join(format!("prof_{}_{seq}.trace", safe(tag)));
         // valgrind unlinks its own temp files, so the filesystem group is not intercepted here
-        let blocked: Vec<String> = self.info.blocked.iter().filter(|b| !BLOCK_FS.contains(&b.as_str())).cloned().collect();
+        let blocked: Vec<String> =
+            self.info.blocked.iter().filter(|b| !BLOCK_FS.contains(&b.as_str())).cloned().collect();
         let mut cmd = self.strace_prefix(&trace, &blocked, 3);
         cmd.extend(
-            ["valgrind", "--tool=callgrind", "--callgrind-out-file=cg.out", "--dump-instr=no", "--compress-strings=no",
-             "--compress-pos=no", "./prog"]
+            [
+                "valgrind",
+                "--tool=callgrind",
+                "--callgrind-out-file=cg.out",
+                "--dump-instr=no",
+                "--compress-strings=no",
+                "--compress-pos=no",
+                "./prog",
+            ]
             .map(String::from),
         );
         let spec = ExecSpec {

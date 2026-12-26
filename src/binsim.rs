@@ -11,8 +11,16 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 const SKIP: &[&str] = &[
-    "_start", "_init", "_fini", "deregister_tm_clones", "register_tm_clones", "__do_global_dtors_aux", "frame_dummy",
-    "codesim_marker", "_dl_relocate_static_pie", "call_weak_fn",
+    "_start",
+    "_init",
+    "_fini",
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "frame_dummy",
+    "codesim_marker",
+    "_dl_relocate_static_pie",
+    "call_weak_fn",
 ];
 const NOISE: &[&str] = &["nop", "nopw", "nopl", "endbr64", "data16", "cs", "xchg", "bti", "paciasp", "autiasp", "udf"];
 
@@ -45,9 +53,14 @@ pub fn parse_objdump(out: &str) -> Vec<Vec<String>> {
         }
         // x86: call ; arm64: bl / blr
         let tok = if op.starts_with("call") || op == "bl" || op == "blr" {
-            let tgt = im.get(2).and_then(|r| target_re.captures(r.as_str())).map(|c| c[1].to_string()).unwrap_or_default();
+            let tgt =
+                im.get(2).and_then(|r| target_re.captures(r.as_str())).map(|c| c[1].to_string()).unwrap_or_default();
             // library calls keep their (mangled) symbol; internal calls are anonymous
-            if tgt.contains("@plt") { format!("call:{}", tgt.split('@').next().unwrap_or("")) } else { "call:internal".into() }
+            if tgt.contains("@plt") {
+                format!("call:{}", tgt.split('@').next().unwrap_or(""))
+            } else {
+                "call:internal".into()
+            }
         } else {
             op.to_string()
         };

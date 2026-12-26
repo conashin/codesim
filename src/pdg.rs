@@ -87,7 +87,13 @@ impl<'a> Builder<'a> {
                 if matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "!=") {
                     flags.insert("C".into());
                 }
-                let lhs_mode = if compound { Mode::DefUse } else if op == "=" { Mode::Def } else { Mode::Use };
+                let lhs_mode = if compound {
+                    Mode::DefUse
+                } else if op == "=" {
+                    Mode::Def
+                } else {
+                    Mode::Use
+                };
                 for (k, c) in kids.into_iter().enumerate() {
                     self.eval(c, p, if k == 0 { lhs_mode } else { Mode::Use }, flags);
                 }
@@ -243,8 +249,12 @@ pub fn features(tree: &Tree) -> PdgFeatures {
                 *out.edges.entry(format!("{}|c|{}", nodes[c].label, n.label)).or_insert(0.0) += 1.0;
                 out.n_ctrl += 1;
             }
-            let srcs: BTreeSet<usize> =
-                n.uses.iter().flat_map(|v| defs_of.get(v.as_str()).into_iter().flatten().copied()).filter(|&d| d != i).collect();
+            let srcs: BTreeSet<usize> = n
+                .uses
+                .iter()
+                .flat_map(|v| defs_of.get(v.as_str()).into_iter().flatten().copied())
+                .filter(|&d| d != i)
+                .collect();
             for d in srcs {
                 *out.edges.entry(format!("{}|d|{}", nodes[d].label, n.label)).or_insert(0.0) += 1.0;
                 out.n_data += 1;

@@ -281,11 +281,8 @@ pub fn gst(a: &[&str], b: &[&str], min_len: usize) -> (f64, Vec<(usize, usize, u
 
 pub fn build_profile(lang: Lang, src: &str, feature_rules: &[(String, Regex)]) -> StaticProfile {
     let (clean, literals) = clean_source(src, lang);
-    let clean_lines: Vec<String> = clean
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect();
+    let clean_lines: Vec<String> =
+        clean.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
     let toks = tokenize(&clean, lang);
     let features = feature_rules.iter().map(|(n, re)| (n.clone(), re.find_iter(&clean).count() as f64)).collect();
     let mut p = StaticProfile { raw: src.to_string(), clean_lines, toks, literals, features, ..Default::default() };

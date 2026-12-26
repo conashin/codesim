@@ -7,8 +7,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const IGNORE_USER_FN: &[&str] = &[
-    "codesim_marker", "_start", "_init", "_fini", "frame_dummy", "register_tm_clones", "deregister_tm_clones",
-    "__do_global_dtors_aux", "__libc_csu_init", "call_weak_fn",
+    "codesim_marker",
+    "_start",
+    "_init",
+    "_fini",
+    "frame_dummy",
+    "register_tm_clones",
+    "deregister_tm_clones",
+    "__do_global_dtors_aux",
+    "__libc_csu_init",
+    "call_weak_fn",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -29,7 +37,9 @@ fn is_hex(n: &str) -> bool {
 fn norm_name(n: &str) -> String {
     let n = n.split("@@").next().unwrap_or(n);
     let n = match n.rfind('@') {
-        Some(i) if n[i + 1..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.') => &n[..i],
+        Some(i) if n[i + 1..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.') => {
+            &n[..i]
+        }
         _ => n,
     };
     match n.find(" [clone") {
@@ -74,7 +84,9 @@ pub fn parse_callgrind_text(text: &str, main_suffix: &str) -> CgProfile {
             }
             skip_next_cost = true;
         } else if line.starts_with("summary:") || line.starts_with("totals:") {
-            if let Some(v) = line.split(':').nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok()) {
+            if let Some(v) =
+                line.split(':').nth(1).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse().ok())
+            {
                 p.ir_total = p.ir_total.max(v);
             }
         }
@@ -138,7 +150,14 @@ pub fn short_api(name: &str) -> String {
             _ => {}
         }
     }
-    out.replace("std::", "").replace("__cxx11::", "").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(70).collect()
+    out.replace("std::", "")
+        .replace("__cxx11::", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(70)
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,6 +174,9 @@ ob=/w/prog\nfn=helper(int*)\n0 40\n\ntotals: 2000\n";
         assert_eq!(p.ir_user, 140);
         assert_eq!(p.user_funcs, 2);
         assert_eq!(p.api.get("__isoc23_scanf"), Some(&5.0));
-        assert_eq!(short_api("std::ostream& std::operator<< <std::char_traits<char> >(std::ostream&, char)"), "ostream& operator<< (ostream&, char)");
+        assert_eq!(
+            short_api("std::ostream& std::operator<< <std::char_traits<char> >(std::ostream&, char)"),
+            "ostream& operator<< (ostream&, char)"
+        );
     }
 }

@@ -107,7 +107,12 @@ pub fn load_rules(path: Option<&Path>) -> Result<(Vec<Rule>, Vec<(String, String
         for p in [&r.spelling_regex, &r.pattern, &r.token_regex, &r.args_regex].into_iter().flatten() {
             re(p, &r.id)?;
         }
-        anyhow::ensure!(matches!(r.kind_of.as_str(), "ast" | "regex" | "syscall" | "lint"), "規則 {}: 未知的 type {}", r.id, r.kind_of);
+        anyhow::ensure!(
+            matches!(r.kind_of.as_str(), "ast" | "regex" | "syscall" | "lint"),
+            "規則 {}: 未知的 type {}",
+            r.id,
+            r.kind_of
+        );
         anyhow::ensure!(matches!(r.action.as_str(), "forbid" | "require"), "規則 {}: 未知的 action {}", r.id, r.action);
     }
     Ok((f.rules.into_iter().filter(|r| r.enabled).collect(), f.feature_regex.into_iter().collect()))
@@ -137,16 +142,26 @@ fn judge(sub: &str, rule: &Rule, hits: Vec<Hit>, mut note: String) -> RuleResult
 }
 
 fn skip(sub: &str, rule: &Rule, status: &str, note: &str) -> RuleResult {
-    RuleResult { sub: sub.into(), rule_id: rule.id.clone(), status: status.into(), count: 0, hits: vec![], note: note.into() }
+    RuleResult {
+        sub: sub.into(),
+        rule_id: rule.id.clone(),
+        status: status.into(),
+        count: 0,
+        hits: vec![],
+        note: note.into(),
+    }
 }
 
 fn line_text(src_of: &dyn Fn(&str) -> Option<String>, file: &str, line: u32) -> String {
-    src_of(file).and_then(|s| s.lines().nth(line.saturating_sub(1) as usize).map(|l| truncate(l.trim(), 160))).unwrap_or_default()
+    src_of(file)
+        .and_then(|s| s.lines().nth(line.saturating_sub(1) as usize).map(|l| truncate(l.trim(), 160)))
+        .unwrap_or_default()
 }
 
 fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
     let cache = std::cell::RefCell::new(std::collections::HashMap::<String, Option<String>>::new());
-    let src_of = |f: &str| cache.borrow_mut().entry(f.to_string()).or_insert_with(|| std::fs::read_to_string(f).ok()).clone();
+    let src_of =
+        |f: &str| cache.borrow_mut().entry(f.to_string()).or_insert_with(|| std::fs::read_to_string(f).ok()).clone();
     let mut hits = Vec::new();
     let want = norm_kind(&rule.kind);
     if want == "recursion" {
@@ -154,9 +169,15 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
             let usr = &tree.nodes[f].usr;
             let mut sub = Vec::new();
             tree.subtree(f, &mut sub);
-            if let Some(&c) = sub.iter().find(|&&c| tree.nodes[c].kind == "CallExpr" && !usr.is_empty() && &tree.nodes[c].ref_usr == usr) {
+            if let Some(&c) = sub
+                .iter()
+                .find(|&&c| tree.nodes[c].kind == "CallExpr" && !usr.is_empty() && &tree.nodes[c].ref_usr == usr)
+            {
                 let n = &tree.nodes[c];
-                hits.push(Hit { loc: format!("{}:{}", n.line, n.col), text: format!("{}() 呼叫自己", tree.nodes[f].spelling) });
+                hits.push(Hit {
+                    loc: format!("{}:{}", n.line, n.col),
+                    text: format!("{}() 呼叫自己", tree.nodes[f].spelling),
+                });
             }
         }
         return Ok(hits);
@@ -221,7 +242,10 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
                     let raw: Vec<&str> = src.lines().collect();
                     for m in pat.find_iter(&text) {
                         let ln = text[..m.start()].matches('\n').count() + 1;
-                        hits.push(Hit { loc: ln.to_string(), text: truncate(raw.get(ln - 1).map_or(m.as_str(), |l| l.trim()), 160) });
+                        hits.push(Hit {
+                            loc: ln.to_string(),
+                            text: truncate(raw.get(ln - 1).map_or(m.as_str(), |l| l.trim()), 160),
+                        });
                     }
                 }
                 out.push(judge(inp.sub, rule, hits, String::new()));
@@ -233,7 +257,10 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
                     let hits = diags
                         .iter()
                         .filter(|d| pat.is_match(&d.check))
-                        .map(|d| Hit { loc: format!("{}:{}", d.line, d.col), text: format!("[{}] {}", d.check, truncate(&d.message, 130)) })
+                        .map(|d| Hit {
+                            loc: format!("{}:{}", d.line, d.col),
+                            text: format!("[{}] {}", d.check, truncate(&d.message, 130)),
+                        })
                         .collect();
                     out.push(judge(inp.sub, rule, hits, String::new()));
                 }
@@ -257,10 +284,15 @@ pub fn check_syscalls(sub: &str, traces: Option<&[(String, Vec<Event>)]>, rules:
         let mut hits = Vec::new();
         for (test, events) in traces {
             for ev in events {
-                if tre.as_ref().is_some_and(|r| !r.is_match(&abstract_event(ev))) || are.as_ref().is_some_and(|r| !r.is_match(&ev.args)) {
+                if tre.as_ref().is_some_and(|r| !r.is_match(&abstract_event(ev)))
+                    || are.as_ref().is_some_and(|r| !r.is_match(&ev.args))
+                {
                     continue;
                 }
-                hits.push(Hit { loc: format!("測資 {test}"), text: format!("{}({}", ev.name, truncate(&ev.args, 120)) });
+                hits.push(Hit {
+                    loc: format!("測資 {test}"),
+                    text: format!("{}({}", ev.name, truncate(&ev.args, 120)),
+                });
             }
         }
         out.push(judge(sub, rule, hits, String::new()));

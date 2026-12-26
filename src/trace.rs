@@ -114,11 +114,42 @@ fn path_class(p: Option<&str>) -> &'static str {
 }
 
 const FD_FIRST: &[&str] = &[
-    "read", "write", "pread64", "pwrite64", "readv", "writev", "close", "fstat", "lseek", "ioctl", "fcntl",
-    "fstatfs", "ftruncate", "dup", "dup2", "dup3", "newfstatat", "statx", "fsync", "getdents64", "fadvise64", "poll",
+    "read",
+    "write",
+    "pread64",
+    "pwrite64",
+    "readv",
+    "writev",
+    "close",
+    "fstat",
+    "lseek",
+    "ioctl",
+    "fcntl",
+    "fstatfs",
+    "ftruncate",
+    "dup",
+    "dup2",
+    "dup3",
+    "newfstatat",
+    "statx",
+    "fsync",
+    "getdents64",
+    "fadvise64",
+    "poll",
 ];
-const PATH_FIRST: &[&str] =
-    &["open", "openat", "creat", "access", "faccessat", "faccessat2", "stat", "lstat", "readlink", "readlinkat", "execve"];
+const PATH_FIRST: &[&str] = &[
+    "open",
+    "openat",
+    "creat",
+    "access",
+    "faccessat",
+    "faccessat2",
+    "stat",
+    "lstat",
+    "readlink",
+    "readlinkat",
+    "execve",
+];
 
 /// Map one syscall to a token: name + coarse argument class (no addresses / pids / sizes).
 pub fn abstract_event(ev: &Event) -> String {
@@ -133,7 +164,11 @@ pub fn abstract_event(ev: &Event) -> String {
         }
         format!("{n}:{cls}")
     } else if n == "mmap" {
-        if a.contains("MAP_ANONYMOUS") { "mmap:anon".into() } else { "mmap:file".into() }
+        if a.contains("MAP_ANONYMOUS") {
+            "mmap:anon".into()
+        } else {
+            "mmap:file".into()
+        }
     } else {
         n.to_string()
     };
@@ -218,7 +253,10 @@ mod tests {
         assert_eq!(tr.file_writes, vec!["/tmp/leak.txt"]);
         let (core, mode) = core_tokens(&tr, &[]);
         assert_eq!(mode, "起始標記");
-        assert_eq!(core, ["read:stdin", "socket:BLOCKED", "clone3:BLOCKED", "openat:other", "write:stdout", "write:stdout"]);
+        assert_eq!(
+            core,
+            ["read:stdin", "socket:BLOCKED", "clone3:BLOCKED", "openat:other", "write:stdout", "write:stdout"]
+        );
         assert_eq!(compress(&core).last().unwrap(), "write:stdout*1");
     }
 }
