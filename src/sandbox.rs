@@ -158,6 +158,9 @@ pub struct Sandbox {
     pub limits: Limits,
     pub info: SandboxInfo,
     ns_prefix: Vec<String>,
+    kill_on_exit: bool,
+    /// first execve to refuse under valgrind (None: profiling is not possible here)
+    valgrind_exec_from: Option<u32>,
     counter: AtomicUsize,
 }
 
@@ -174,6 +177,34 @@ fn probe(cmd: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn supports_kill_on_exit() -> bool {
+    Command::new("strace")
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--kill-on-exit"))
+}
+
+/// Count the execve calls valgrind itself makes: some distributions ship `valgrind` as a shell
+/// script, so the number differs. The result is the first execve the program may not make.
+fn probe_valgrind(dir: &Path) -> Option<u32> {
+    let log = dir.join("valgrind-probe.trace");
+    let ok = Command::new("strace")
+        .args(["-f", "-qq", "-e", "trace=execve", "-o"])
+        .arg(&log)
+        .args(["valgrind", "--tool=callgrind", "--callgrind-out-file=/dev/null", "/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let text = fs::read_to_string(&log).ok()?;
+    let _ = fs::remove_file(&log);
+    // the launching execve is in the log but not counted by strace's injection
+    let execs = text.lines().filter(|l| l.contains("execve(") && l.ends_with("= 0")).count();
+    (ok && execs > 0).then_some(execs as u32)
 }
 
 fn chmod(p: &Path, mode: u32) {
@@ -246,6 +277,10 @@ impl Sandbox {
         if !info.strace {
             info.notes.push("找不到 strace：無法攔截 syscall，行為比對只剩輸出等價性".into());
         }
+        let kill_on_exit = info.strace && supports_kill_on_exit();
+        if info.strace && !kill_on_exit {
+            info.notes.push("strace 不支援 --kill-on-exit：追蹤器中止時受測程式可能脫離沙箱".into());
+        }
         let mut ns_prefix: Vec<String> = Vec::new();
         if which("unshare") {
             for base in [&["unshare", "-n", "-i"][..], &["unshare", "-r", "-n", "-i"][..]] {
@@ -286,7 +321,20 @@ impl Sandbox {
         };
         blocked.extend(BLOCK_NETWORK.iter().chain(BLOCK_SYSTEM).chain(BLOCK_FS));
         info.blocked = blocked.iter().map(|s| s.to_string()).collect();
-        Ok(Sandbox { root, trace_dir, limits, info, ns_prefix, counter: AtomicUsize::new(1) })
+        let valgrind_exec_from = (info.strace && info.valgrind).then(|| probe_valgrind(&trace_dir)).flatten();
+        if info.strace && info.valgrind && valgrind_exec_from.is_none() {
+            info.notes.push("valgrind 無法在 strace 下啟動：不做 callgrind 剖析".into());
+        }
+        Ok(Sandbox {
+            root,
+            trace_dir,
+            limits,
+            info,
+            ns_prefix,
+            kill_on_exit,
+            valgrind_exec_from,
+            counter: AtomicUsize::new(1),
+        })
     }
 
     fn new_dir(&self, tag: &str) -> Result<(PathBuf, usize)> {
@@ -465,9 +513,18 @@ impl Sandbox {
         b
     }
 
+    /// `exec_from`: the first execve to refuse, counted per tracee. strace does not count the execve
+    /// that launches the command, so 1 refuses every exec made by the program itself. valgrind execs
+    /// its own binaries first, see `probe_valgrind`.
     fn strace_prefix(&self, trace: &Path, blocked: &[String], exec_from: u32) -> Vec<String> {
         let mut cmd = self.ns_prefix.clone();
-        cmd.extend(["strace", "-f", "-qq", "-s", "80", "-o"].map(String::from));
+        cmd.extend(["strace", "-f", "-qq", "-s", "80"].map(String::from));
+        if self.kill_on_exit {
+            // whatever ends strace (wall-clock kill, its own CPU limit) also ends every tracee,
+            // including ones that left the process group with setsid()
+            cmd.push("--kill-on-exit".into());
+        }
+        cmd.push("-o".into());
         cmd.push(trace.to_string_lossy().into_owned());
         if self.info.privdrop {
             cmd.extend(["-u", "nobody"].map(String::from));
@@ -491,7 +548,7 @@ impl Sandbox {
         };
         let trace = self.info.strace.then(|| self.trace_dir.join(format!("{}_{seq}.trace", safe(tag))));
         let mut cmd = match &trace {
-            Some(t) => self.strace_prefix(t, &self.info.blocked, 2),
+            Some(t) => self.strace_prefix(t, &self.info.blocked, 1),
             None => self.ns_prefix.clone(),
         };
         cmd.extend(prog);
@@ -523,9 +580,9 @@ impl Sandbox {
     /// Run once under valgrind/callgrind — still inside the namespaces, as nobody, with the
     /// process/network syscalls intercepted. Returns the callgrind output file.
     pub fn profile(&self, build: &Build, lang: Lang, stdin: Option<&Path>, tag: &str) -> Result<Option<PathBuf>> {
-        if lang == Lang::Python || !self.info.valgrind || !self.info.strace {
+        let Some(exec_from) = self.valgrind_exec_from.filter(|_| lang != Lang::Python) else {
             return Ok(None);
-        }
+        };
         let (w, seq) = self.new_dir(&format!("prof_{tag}"))?;
         fs::copy(build.dir.join(&build.exe), w.join("prog"))?;
         chmod(&w.join("prog"), 0o755);
@@ -533,7 +590,7 @@ impl Sandbox {
         // valgrind unlinks its own temp files, so the filesystem group is not intercepted here
         let blocked: Vec<String> =
             self.info.blocked.iter().filter(|b| !BLOCK_FS.contains(&b.as_str())).cloned().collect();
-        let mut cmd = self.strace_prefix(&trace, &blocked, 3);
+        let mut cmd = self.strace_prefix(&trace, &blocked, exec_from);
         cmd.extend(
             [
                 "valgrind",

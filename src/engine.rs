@@ -318,6 +318,7 @@ fn run_dynamic(
     subs: &[Submission],
     built: &[Built],
     tests: &[TestCase],
+    log: &dyn Fn(String),
 ) -> Result<Dynamic> {
     let mut inputs = Vec::new();
     for t in tests.iter().filter(|t| t.input.is_some()).take(opts.mutate) {
@@ -440,6 +441,8 @@ fn run_dynamic(
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
+            let (total, ok) = (profiles.len(), profiles.iter().filter(|p| p.1.as_ref().is_some_and(|c| c.ok)).count());
+            log(format!("      callgrind 剖析 (測資 {}): {ok}/{total} 份成功", t.name));
             for (i, cg) in profiles {
                 behaviour[i].cg = cg;
             }
@@ -586,7 +589,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             profile_test: None,
         }
     } else {
-        let d = run_dynamic(&sb, &pool, opts, &subs, &built, &tests)?;
+        let d = run_dynamic(&sb, &pool, opts, &subs, &built, &tests, log)?;
         let blocked: usize = d.runs.iter().map(|r| r.blocked.len()).sum();
         log(format!("[5/6] 沙箱執行 {} 次，攔截 {blocked} 次危險 syscall", d.runs.len()));
         d

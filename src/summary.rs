@@ -29,7 +29,26 @@ fn submission(a: &Analysis, s: &SubResult) -> Value {
     }
     let lint = s.diags.as_ref().map(|d| count_map(d.iter().map(|d| d.check.clone())));
     let blocked: usize = a.runs.iter().filter(|r| &r.sub == name).map(|r| r.blocked.len()).sum();
+    let tests: Map<String, Value> = a
+        .runs
+        .iter()
+        .filter(|r| &r.sub == name)
+        .map(|r| {
+            let v = json!({
+                "status": r.status, "signal": r.signal, "exit_code": r.exit_code, "syscalls": r.core_count,
+                "cut_mode": r.cut_mode, "blocked": r.blocked.len(), "top": r.top_tokens,
+            });
+            (r.test.clone(), v)
+        })
+        .collect();
+    let callgrind = s
+        .behaviour
+        .cg
+        .as_ref()
+        .map(|c| json!({"ok": c.ok, "ir_total": c.ir_total, "ir_user": c.ir_user, "api_functions": c.api.len()}));
     json!({
+        "tests": tests,
+        "callgrind": callgrind,
         "lang": s.sub.lang.name(),
         "build_ok": s.build_ok,
         "build_log": if s.build_ok { String::new() } else { truncate(&s.build_log, 2000) },

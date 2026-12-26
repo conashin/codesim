@@ -122,11 +122,17 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 
 - 系統呼叫序列相似度：Python 用 `difflib` 比率（上限 4000），Rust 用 LCS 比率（上限 3000）。
 - `objdump` 改在沙箱內執行（Python 版在沙箱外）。
+- **execve 攔截**：`strace` 的 `when=` 不計啟動受測程式的那次，Python 版的 `when=2+` 實際上放行第一次 exec。Rust 版執行時用 `1+`，valgrind 剖析的起點於啟動時實測（`/usr/bin/valgrind` 在部分發行版是 shell script）。
+- `strace --kill-on-exit`：追蹤器因任何原因結束時連同受測程式一起結束（含 `setsid` 脫離群組者）。
+- 嘗試 exec 的程式在 valgrind 下無法剖析（valgrind 不能從失敗的 execve 復原），沒有 `api` / `ir` 指標。
 - AST 沒有任何函式定義、PDG 沒有任何節點時視為缺項，不以空集合給 1.0。
 - AST 診斷訊息只保留提交自身檔案的內容。
 
 ## 9. 已知風險
 - **libclang 在主行程內解析學生檔案，不在沙箱裡**（完整模式為 root）。學生可用 `#include` 讓它讀任意檔案；診斷過濾只擋掉直接引述，根治需把解析移到沙箱內的子行程。
+- `strace` 與受測程式共用 CPU rlimit：系統呼叫極多的程式（約每 CPU 秒 5 萬次）會被誤判 TLE。根治需只對受測程式設限（例如經 `prlimit` 啟動）。
+- `io_uring` 不在攔截清單，可繞過 syscall 層的檔案與網路攔截（network namespace、降權仍有效）。
+- `--allow-threads` 放行 `clone`，等同也放行 `fork`。
 - aarch64 從未實測：strace 輸出格式、callgrind、`constructor(101)` 標記、objdump 的 opcode 名稱都只在 x86_64 驗證過（且是 Python 版）。
 - libclang 版本：開發環境為 LLVM 18。運算子符號靠 `clang_tokenize` 取得，巨集內的運算子可能取到 `?`。
 - 沙箱不是 VM 等級的隔離；README 要寫明建議在容器內執行。
