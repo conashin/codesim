@@ -459,10 +459,20 @@ mod tests {
     fn statement_order_does_not_change_paths() {
         let Some((paths, subtrees)) = compare(SUM_PRODUCT, REORDERED) else { return };
         assert_eq!(paths, 1.0);
-        // Whole-subtree hashes include the order of children, so every ancestor of a moved statement
-        // changes and only the untouched inner subtrees still match (about 0.38 for this small one).
-        let (_, other) = compare(SUM_PRODUCT, UNRELATED).unwrap();
-        assert!(subtrees > other && subtrees < 1.0, "reordered {subtrees}, unrelated {other}");
+        // Whole-subtree hashes include the order of children on purpose, so every ancestor of a moved
+        // statement changes and only the untouched inner subtrees still match (0.38 here). The range
+        // pins that: a change to the hashing has to be a deliberate decision.
+        assert!((0.3..0.5).contains(&subtrees), "{subtrees}");
+    }
+
+    #[test]
+    fn subtrees_see_the_order_of_dependent_statements() {
+        let a = "int f(int x) { x = x + 1; x = x * 2; return x; }";
+        let b = "int f(int x) { x = x * 2; x = x + 1; return x; }";
+        let Some((paths, subtrees)) = compare(a, b) else { return };
+        // the two programs compute different values, which the paths cannot tell
+        assert_eq!(paths, 1.0);
+        assert!(subtrees < 1.0, "{subtrees}");
     }
 
     #[test]
