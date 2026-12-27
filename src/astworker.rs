@@ -12,7 +12,6 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const SUBCOMMAND: &str = "__ast-worker";
@@ -60,11 +59,7 @@ pub struct Parser<'a> {
 impl<'a> Parser<'a> {
     /// Fails when libclang cannot be loaded by the sandboxed child.
     pub fn new(sb: &'a Sandbox) -> Result<Parser<'a>> {
-        // the binary may live somewhere `nobody` cannot reach, so run a copy from the sandbox root
-        let exe = sb.root.join("codesim-ast");
-        fs::copy("/proc/self/exe", &exe).context("無法複製執行檔供 AST worker 使用")?;
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
-        let parser = Parser { sb, exe, includes: HashMap::new() };
+        let parser = Parser { sb, exe: sb.helper().to_path_buf(), includes: HashMap::new() };
         let empty = Job { c: false, sys_inc: vec![], sources: vec![], own: vec![] };
         parser.call(&empty, &parser.sb.root)?;
         Ok(parser)

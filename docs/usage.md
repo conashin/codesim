@@ -61,7 +61,7 @@ tests/
 - 比對輸出時忽略行尾空白與結尾空行。
 - 不給 `--tests` 時，以空輸入執行一次。
 
-執行前收緊權限，避免提交讀到答案或他人作業（root 仍可讀取）：
+沙箱內看不到這兩個目錄（需要 mount namespace），但仍請在執行前收緊權限，避免提交讀到其他副本（root 仍可讀取）：
 
 ```bash
 chmod -R go-rwx submissions tests
@@ -96,7 +96,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | `--rules FILE` | 內建規則 | 整份取代內建規則 |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
-| `--jobs N` | CPU 數 | 平行執行數 |
+| `--jobs N` | CPU 數 | 平行執行數；無法建立 PID namespace 時固定為 1 |
 | `--cpu 秒` | `2` | 整數 1–3600，每次執行的 CPU 上限 |
 | `--wall 秒` | `6` | 大於 0、至多 3600，每次執行的實際時間上限 |
 | `--mem MB` | `512` | 1–1048576 |
@@ -104,7 +104,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | `--no-valgrind` | | 不做 callgrind 剖析 |
 | `--no-lint` | | 不執行 lint |
 | `--static-only` | | 只編譯與靜態分析 |
-| `--allow-threads` | | 放行 `clone` / `clone3`（也會放行行程複製） |
+| `--allow-threads` | | 放行 `clone`（也會放行行程複製）；`clone3` 回報不支援，讓 glibc 改用 `clone`；帶 `CLONE_UNTRACED` 的呼叫一律拒絕 |
 | `--allow-unprivileged` | | 無法降權時仍執行；提交能讀你能讀的任何檔案，**僅限可信任的提交** |
 | `--help`、`--version` | | |
 
@@ -129,6 +129,8 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 
 系統呼叫極多的程式（預設上限下約十幾萬次）可能因追蹤耗時而 TLE，可調高 `--cpu`、`--wall`。
 
+碰觸其他行程或在各次執行間留下資料的系統呼叫一律回傳 `EPERM`，包括 `pidfd_*`、`process_vm_*`、SysV 共享記憶體／號誌／訊息佇列、POSIX 訊息佇列，以及 CPU 親和性、排程與優先權設定（含多執行緒程式對自己的設定）。
+
 ### JSON
 
 主要欄位：
@@ -140,7 +142,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | `submissions.<名稱>.rules.<ID>` | `status`、`count`、`hits`、`note` |
 | `submissions.<名稱>.error_violations`、`warning_violations` | 違反的規則數 |
 | `pairs[]` | `a`、`b`、`static`、`behaviour`、`overall`、`static_z`、`verdict`、`regions` |
-| `sandbox` | 本次實際啟用的防護與注意事項 |
+| `sandbox` | 本次實際啟用的防護（含 `pid_ns`、實際平行數 `jobs`）與注意事項 |
 
 列出需要注意的配對（需安裝 `jq`）：
 
@@ -168,4 +170,5 @@ jq -r '.submissions | to_entries[] | select(.value.error_violations > 0) | [.key
 | `內找不到任何 *.in 測資` | 測資副檔名須為 `.in` |
 | `無法載入 libclang` | 安裝 `libclang-dev` 或設定 `LIBCLANG_PATH`；否則 AST 規則為「無法分析」 |
 | `找不到 strace` | 安裝後重跑；沒有它就**不攔截系統呼叫** |
+| `無法建立 PID namespace` | 提交改為逐一處理且隔離較弱；在虛擬機或允許建立 namespace（需 `CAP_SYS_ADMIN`）的環境執行 |
 | 多執行緒程式全部 RE | 加 `--allow-threads` |

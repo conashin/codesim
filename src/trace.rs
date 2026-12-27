@@ -46,6 +46,13 @@ pub fn parse_trace_text(text: &str) -> Trace {
     let r = res();
     let mut tr = Trace::default();
     let mut pending: HashMap<(u32, String), usize> = HashMap::new();
+    // what the sandbox's seccomp filter answers, see sandbox.rs: a `clone3` reported as missing is not
+    // something the program did, and a refused CLONE_UNTRACED is an interception like the others
+    let mut absent = HashSet::new();
+    let missing = |name: &str, rest: &str| name == "clone3" && rest.ends_with("= -1 ENOSYS (Function not implemented)");
+    let untraced = |name: &str, args: &str, rest: &str| {
+        name == "clone" && args.contains("CLONE_UNTRACED") && rest.contains("= -1 EPERM")
+    };
     for raw in text.lines() {
         let Some(m) = r.line.captures(raw) else { continue };
         let pid: u32 = m[1].parse().unwrap_or(0);
@@ -53,7 +60,10 @@ pub fn parse_trace_text(text: &str) -> Trace {
         if rest.starts_with("<...") {
             if let Some(rm) = r.resumed.captures(rest) {
                 if let Some(idx) = pending.remove(&(pid, rm[1].to_string())) {
-                    if rest.contains("(INJECTED)") {
+                    if missing(&rm[1], rest) {
+                        absent.insert(idx);
+                    }
+                    if rest.contains("(INJECTED)") || untraced(&rm[1], &tr.events[idx].args, rest) {
                         tr.events[idx].injected = true;
                         tr.violations.push(idx);
                     }
@@ -66,8 +76,11 @@ pub fn parse_trace_text(text: &str) -> Trace {
         }
         let Some(cm) = r.call.captures(rest) else { continue };
         let (name, args) = (cm[1].to_string(), cm[2].to_string());
+        if missing(&name, rest) {
+            continue;
+        }
         let idx = tr.events.len();
-        let injected = rest.contains("(INJECTED)");
+        let injected = rest.contains("(INJECTED)") || untraced(&name, &args, rest);
         if rest.contains("<unfinished ...>") {
             pending.insert((pid, name.clone()), idx);
         } else if injected {
@@ -77,6 +90,17 @@ pub fn parse_trace_text(text: &str) -> Trace {
             tr.file_writes.push(first_string(&args).unwrap_or_else(|| args.chars().take(60).collect()));
         }
         tr.events.push(Event { name, args, injected });
+    }
+    if !absent.is_empty() {
+        // the indices in `violations` move up past the events taken out
+        for v in &mut tr.violations {
+            *v -= absent.iter().filter(|&&a| a < *v).count();
+        }
+        let mut i = 0;
+        tr.events.retain(|_| {
+            i += 1;
+            !absent.contains(&(i - 1))
+        });
     }
     tr
 }
@@ -318,6 +342,25 @@ mod tests {
 10  exit_group(0) = ?
 10  +++ exited with 0 +++
 "#;
+
+    #[test]
+    fn answers_of_the_seccomp_filter() {
+        let tr = parse_trace_text(
+            r#"10  clone3({flags=CLONE_VM}, 88) = -1 ENOSYS (Function not implemented)
+10  clone3({flags=CLONE_VM}, 88 <unfinished ...>
+11  write(1, "x", 1) = 1
+10  <... clone3 resumed>) = -1 ENOSYS (Function not implemented)
+10  socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = -1 EPERM (Operation not permitted) (INJECTED)
+10  clone(child_stack=NULL, flags=CLONE_UNTRACED|SIGCHLD) = -1 EPERM (Operation not permitted)
+10  clone(child_stack=NULL, flags=CLONE_UNTRACED|SIGCHLD <unfinished ...>
+10  <... clone resumed>) = -1 EPERM (Operation not permitted)
+"#,
+        );
+        let names: Vec<&str> = tr.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["write", "socket", "clone", "clone"]);
+        assert_eq!(tr.violations, [1, 2, 3]);
+        assert!(tr.violations.iter().all(|&v| tr.events[v].injected));
+    }
 
     #[test]
     fn parse_and_cut() {

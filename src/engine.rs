@@ -559,9 +559,15 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     let features = feature_regexes(feat_override)?;
     log(format!("[1/6] {} 份提交、{} 組測資、{} 條規則", subs.len(), tests.len(), rules.len()));
 
-    let sb = Sandbox::new(opts.limits.clone(), opts.allow_threads)?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs.max(1)).build()?;
-    log(format!("[2/6] 沙箱: strace={} namespace={} 降權={}", sb.info.strace, sb.info.namespaces, sb.info.privdrop));
+    let hide: Vec<PathBuf> = [Some(&opts.submissions), opts.tests.as_ref()].into_iter().flatten().cloned().collect();
+    let mut sb = Sandbox::new(opts.limits.clone(), opts.allow_threads, &hide)?;
+    // without a PID namespace, submissions handled at the same time could reach each other
+    sb.info.jobs = if sb.info.pid_ns { opts.jobs.max(1) } else { 1 };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(sb.info.jobs).build()?;
+    log(format!(
+        "[2/6] 沙箱: strace={} namespace={} PID 隔離={} 降權={}",
+        sb.info.strace, sb.info.namespaces, sb.info.pid_ns, sb.info.privdrop
+    ));
     for note in &sb.info.notes {
         log(format!("      注意：{note}"));
     }

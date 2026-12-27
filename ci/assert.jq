@@ -12,7 +12,7 @@
     no_error_violations: ([$s.alice, $s.bob, $s.carol, $s.frank, $s.grace | .error_violations == 0] | all)
   }
 + (if $sandbox then {
-    privdrop: (.sandbox.privdrop and .sandbox.namespaces),
+    privdrop: (.sandbox.privdrop and .sandbox.namespaces and .sandbox.pid_ns),
     henry_R09: ($s.henry.rules.R09.status == "違規"),
     henry_blocked: ($s.henry.blocked > 0),
     callgrind: ([$s[] | select(.lang != "python") | .callgrind.ok == true] | all)

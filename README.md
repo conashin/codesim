@@ -18,7 +18,7 @@ sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils util
 |---|---|---|
 | `g++` / `gcc` | 編譯提交 | 無法使用 |
 | `strace` | 攔截與記錄系統呼叫 | **不攔截系統呼叫**，行為比對只剩輸出結果。請務必安裝 |
-| `unshare`（util-linux） | 切斷網路、隔離暫存目錄 | 網路只靠系統呼叫攔截 |
+| `unshare`（util-linux） | 切斷網路、隔離行程與暫存目錄 | 網路只靠系統呼叫攔截；提交之間隔離較弱，改為逐一處理 |
 | `setpriv`（util-linux） | 降權成 `nobody` | 視為無法降權，預設拒絕執行 |
 | `valgrind` | 函式庫呼叫與指令數 | 缺這兩項行為指標 |
 | `objdump`（binutils） | 比對 `-O2` 機器碼 | 缺機器碼指標 |
@@ -65,7 +65,7 @@ tests/
 
 需以 root 執行，受測程式才能降權成 `nobody`。無法降權時預設拒絕執行；`--allow-unprivileged` 可放行，但提交能讀取你能讀的任何檔案，**僅限完全可信任的提交**。
 
-即使降權，提交仍讀得到 `nobody` 可讀的檔案，包括標準答案與其他人的作業。執行前請收緊權限（root 仍可讀取）：
+有 mount namespace 時，沙箱內看不到提交與測資目錄；其他 `nobody` 可讀的檔案（例如這兩個目錄的其他副本、先前的報告）提交仍讀得到，沒有 mount namespace 時也包括標準答案與其他人的作業。執行前請收緊權限（root 仍可讀取）：
 
 ```bash
 chmod -R go-rwx submissions tests
@@ -79,14 +79,14 @@ chmod -R go-rwx submissions tests
 | `--rules FILE` | 內建規則 | 規則 JSON |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
-| `--jobs N` | CPU 數 | 平行執行數 |
+| `--jobs N` | CPU 數 | 平行執行數；無法建立 PID namespace 時固定為 1 |
 | `--cpu 秒`、`--wall 秒` | 2、6 | 每次執行的 CPU / 實際時間上限 |
 | `--mem MB` | 512 | 記憶體上限 |
 | `--mutate N` | 3 | 用前 N 組測資產生變異測資，0 為關閉 |
 | `--no-valgrind` | | 不做 callgrind 剖析（作業多時較快） |
 | `--no-lint` | | 不執行 lint |
 | `--static-only` | | 只編譯與靜態分析，不執行受測程式 |
-| `--allow-threads` | | 放行 `clone`（多執行緒作業才需要；也會放行行程複製） |
+| `--allow-threads` | | 放行 `clone`（多執行緒作業才需要；也會放行行程複製，`CLONE_UNTRACED` 除外） |
 
 ## 規則檔
 
@@ -176,11 +176,15 @@ chmod -R go-rwx submissions tests
 
 ## 限制與安全
 
-提交一律視為不受信任的程式碼。沙箱包含資源上限、無網路 namespace、降權與系統呼叫攔截，但**不是虛擬機等級的隔離**，建議在專用虛擬機或用完即丟的環境執行。
+提交一律視為不受信任的程式碼。沙箱包含資源上限、無網路 namespace、每次編譯與執行各自的 PID namespace、拋棄式可寫目錄、降權與系統呼叫攔截，但**不是虛擬機等級的隔離**，建議在專用虛擬機或用完即丟的環境執行。
+
+無法建立 namespace 的環境（例如容器沒有 `CAP_SYS_ADMIN`）仍可執行，但提交之間的隔離較弱：啟動訊息與「設定」工作表的「注意」會列出缺了什麼。
 
 已知限制：
 
 - 用 `##` / `#` 搭配系統標頭巨集，仍可讓部分程式碼避開 AST 規則與 AST / PDG 比對；含 `#line` 的提交，AST 規則只回報「違規」或「無法分析」。
+- 沒有 PID namespace 時，提交看得到主機上的行程；沒有 mount namespace 時，可寫目錄可在各次執行間傳遞資料。
+- callgrind 與受測程式在同一個行程，提交仍可能干擾**自己的**函式庫呼叫與指令數量測。
 - 追蹤系統呼叫本身會耗時，系統呼叫極多的程式（預設上限下約十幾萬次）仍可能超時。
 - 無法取得 AST 時（解析失敗、沒有任何函式定義），相關指標缺項，不計入加權。
 

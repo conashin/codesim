@@ -220,8 +220,13 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
         |f: &str| cache.borrow_mut().entry(f.to_string()).or_insert_with(|| std::fs::read_to_string(f).ok()).clone();
     let mut hits = Vec::new();
     let want = norm_kind(&rule.kind);
+    let sp_re = rule.spelling_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
+    let named = |name: &str| {
+        rule.spelling.as_ref().is_none_or(|s| s == name) && sp_re.as_ref().is_none_or(|r| r.is_match(name))
+    };
     if want == "recursion" {
-        for f in tree.functions() {
+        // `spelling` / `spelling_regex` pick the functions by name
+        for f in tree.functions().into_iter().filter(|&f| named(&tree.nodes[f].spelling)) {
             let usr = &tree.nodes[f].usr;
             let mut sub = Vec::new();
             tree.subtree(f, &mut sub);
@@ -238,7 +243,6 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
         }
         return Ok(hits);
     }
-    let sp_re = rule.spelling_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
     let mut seen = std::collections::HashSet::new();
     let own = tree.emitted_func_usrs();
     for n in &tree.nodes {
@@ -246,10 +250,7 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
             continue;
         }
         let name = if n.spelling.is_empty() { &n.callee } else { &n.spelling };
-        if rule.spelling.as_ref().is_some_and(|s| s != name) {
-            continue;
-        }
-        if sp_re.as_ref().is_some_and(|r| !r.is_match(name)) {
+        if !named(name) {
             continue;
         }
         if rule.operator.as_ref().is_some_and(|o| o != &n.op) {
@@ -490,6 +491,34 @@ void mine(int *p) {
 }";
         let Some(hits) = r03(src) else { return };
         assert_eq!(hits, [3]);
+    }
+
+    #[test]
+    fn recursion_rules_filter_by_function_name() {
+        let src = "int fact(int n) { return n < 2 ? 1 : n * fact(n - 1); }
+int walk(int n) { return n ? walk(n - 1) : 0; }
+int main() { return fact(3) + walk(2); }";
+        let cases = [("", "1,2 通過"), (r#","spelling":"fact""#, "1 通過"), (r#","spelling_regex":"^wa""#, "2 通過")];
+        let cases =
+            cases.into_iter().chain([(r#","spelling":"main""#, " 違規"), (r#","spelling_regex":"^$""#, " 違規")]);
+        snippet(src, |tree, file| {
+            for (filter, want) in cases {
+                let rule = format!(r#""type":"ast","kind":"RECURSION","action":"require"{filter}"#);
+                let files = [file.to_path_buf()];
+                let input = StaticInput {
+                    sub: "t",
+                    lang: Lang::Cpp,
+                    files: &files,
+                    tree: Some(tree),
+                    ast_unavailable: "",
+                    ast_unverified: None,
+                    diags: None,
+                };
+                let result = check_static(&input, &one(&rule).unwrap().0).unwrap().remove(0);
+                let lines: Vec<&str> = result.hits.iter().map(|h| h.loc.split(':').next().unwrap()).collect();
+                assert_eq!(format!("{} {}", lines.join(","), result.status), want, "{filter}");
+            }
+        });
     }
 
     fn one(extra: &str) -> Result<RuleSet> {

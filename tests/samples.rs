@@ -94,6 +94,7 @@ fn full_run_blocks_and_flags_the_expected_submissions() {
     let v = run("full", &[]);
     assert_eq!(v["sandbox"]["privdrop"], true, "this test must run as root");
     assert_eq!(v["sandbox"]["namespaces"], true);
+    assert_eq!(v["sandbox"]["pid_ns"], true);
     rules_and_lint(&v);
 
     // henry connects to the network, starts a shell and deletes a file

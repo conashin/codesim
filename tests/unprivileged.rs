@@ -15,6 +15,10 @@ fn workdir() -> PathBuf {
 }
 
 fn codesim(d: &Path, extra: &[&str]) -> Output {
+    command(d, extra).output().unwrap()
+}
+
+fn command(d: &Path, extra: &[&str]) -> Command {
     let is_root = fs::metadata("/proc/self").unwrap().uid() == 0;
     let mut c = if is_root {
         let mut c = Command::new("setpriv");
@@ -27,9 +31,8 @@ fn codesim(d: &Path, extra: &[&str]) -> Output {
         .args(["--static-only", "--no-lint", "--json"])
         .arg(d.join("o.json"))
         .args(extra)
-        .env("HOME", d)
-        .output()
-        .unwrap()
+        .env("HOME", d);
+    c
 }
 
 #[test]
@@ -50,5 +53,13 @@ fn refuses_to_run_without_privilege_drop() {
 
     let out = codesim(&d, &["--allow-unprivileged"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // a service may run without $HOME: the work directory is then relative to where it starts
+    let mut c = command(&d, &["--allow-unprivileged"]);
+    let out = c.env_remove("HOME").current_dir(&d).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let json = fs::read_to_string(d.join("o.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["submissions"]["b"]["build_ok"], true, "{}", v["submissions"]["b"]["build_log"]);
     fs::remove_dir_all(&d).unwrap();
 }
