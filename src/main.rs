@@ -2,6 +2,7 @@
 mod ast;
 mod astworker;
 mod binsim;
+mod clang_kinds;
 mod directives;
 mod engine;
 mod lang;

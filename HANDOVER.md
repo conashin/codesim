@@ -31,6 +31,7 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 | `src/ast.rs`、`src/astworker.rs` | 已實跑（x86_64、LLVM 18），在沙箱子行程解析 | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
 | `src/pdg.rs` | 完成，有測試 | 簡化 PDG |
 | `src/rules.rs` | 已實跑 | ast / regex / syscall / lint 四種皆跑過；R01 有片段測試，其餘由 `tests/samples.rs` 涵蓋 |
+| `src/clang_kinds.rs` | 由 libclang 18 匯出 | `rules.rs` 用來檢查 `ast` 規則的 `kind`；不含 C/C++ 解析不會產生的種類（ObjC、OpenMP、前置處理）。libclang 升版出現新種類時需更新 |
 | `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
 | `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |
@@ -78,7 +79,7 @@ codesim <submissions> [--tests DIR] [--rules FILE] [--out report.xlsx] [--json s
 摘要、配對明細、相似度矩陣、規則總覽、規則違規明細、**Lint**（每人每個 check 的次數 + 明細）、沙箱攔截、執行紀錄、Syscall直方圖、API呼叫、靜態特徵（加 AST 節點數、PDG 節點/邊數）、比對區段、設定、方法說明（把 AST、PDG、Lint 改標為已實作）。
 
 ### 規則檔
-`rules.default.json` 沿用 Python 版格式。`kind` 同時接受 `ARRAY_SUBSCRIPT_EXPR` 與 `ArraySubscriptExpr`（`rules.rs` 的 `norm_kind`）。新增 `type: "lint"`，以 `pattern` 比對 check id。
+`rules.default.json` 沿用 Python 版格式。`kind` 同時接受 `ARRAY_SUBSCRIPT_EXPR` 與 `ArraySubscriptExpr`（`rules.rs` 的 `norm_kind`）。新增 `type: "lint"`，以 `pattern` 比對 check id。載入時嚴格檢查（見第 8 節）。
 
 ## 6. Workflow 需求
 
@@ -133,6 +134,8 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - libclang 改在沙箱內的子行程執行（`codesim __ast-worker`，無網路、`nobody`、rlimit），主行程不載入 libclang；Python 版在主行程內解析。樹超過 2000 層或整份解析失敗時，AST 規則回報「無法分析」。
 - libclang 解析的是 g++ 預處理後的副本（`preprocess.rs`），Python 版直接解析原始檔：第一段由 `g++ -E` 決定條件分支，第二段展開提交自身的巨集；系統標頭的巨集仍交給 libclang。行號與原始檔一致，欄號可能略有出入。
 - 提交含 `#line` 或行標記指示詞、原始字串內含行標記樣式、或同一行在多次引入間展開不同時，只有「禁止且已發現」的 AST 違規照常回報，其餘一律「無法分析」。
+- 規則檔載入時嚴格檢查，下列情況直接報錯（含停用的規則）：最外層或規則內的未知欄位（`_` 開頭者視為註解）、`id` 重複、`ast` 規則缺 `kind` 或 `kind` 不存在、`regex` 規則缺 `pattern`。Python 版忽略未知欄位且不查 `id` 與 `pattern`。
+- `kind` 只認 clang 名稱（不分大小寫與底線）：`COMPOUND_ASSIGNMENT_OPERATOR`、`CONSTRUCTOR`、`DESTRUCTOR` 等與 clang 名稱不同的 Python 綁定名稱，Python 版可用，Rust 版報錯並提示正確名稱。
 
 ## 9. 已知風險
 - 用 `##` / `#` 把系統標頭巨集組成名稱（如 `XCAT(SEL_, INT_MAX)`），g++ 與 libclang 的展開仍會不同，可藏住程式碼（已實測）。
