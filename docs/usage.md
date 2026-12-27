@@ -1,6 +1,6 @@
 # 使用手冊
 
-本文以 v2.0.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
+本文以 v2.0.1 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
 
 > 提交是**不受信任的程式碼**。建議在專用虛擬機或用完即丟的環境執行。
 
@@ -11,11 +11,11 @@
 **預建執行檔**（需 glibc 2.39 以上，例如 Ubuntu 24.04；aarch64 把檔名中的 `x86_64` 換掉）：
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.0.0/codesim-2.0.0-linux-x86_64.tar.gz
+curl -LO https://github.com/conashin/codesim/releases/download/v2.0.1/codesim-2.0.1-linux-x86_64.tar.gz
 ```
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.0.0/SHA256SUMS
+curl -LO https://github.com/conashin/codesim/releases/download/v2.0.1/SHA256SUMS
 ```
 
 ```bash
@@ -23,7 +23,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-tar -xzf codesim-2.0.0-linux-x86_64.tar.gz
+tar -xzf codesim-2.0.1-linux-x86_64.tar.gz
 ```
 
 **自行建置**（Rust 1.89 以上），執行檔在 `target/release/codesim`：
