@@ -1,4 +1,4 @@
-# Expected behaviour of samples/ (HANDOVER.md §6). Usage: jq -r --argjson sandbox true|false -f ci/assert.jq out.json
+# Expected behaviour of samples/. Usage: jq -r --argjson sandbox true|false -f ci/assert.jq out.json
 .submissions as $s
 | (.pairs[] | select(.a == "alice" and .b == "bob")) as $ab
 | {

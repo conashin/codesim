@@ -22,7 +22,7 @@ codesim 會編譯並執行**不受信任的程式碼**。下列情況屬於安�
 
 - 沙箱不是虛擬機等級的隔離；核心本身的漏洞不在本專案能防禦的範圍。
 - 提交讀得到 `nobody` 可讀的檔案。
-- `#ifndef __clang__` 可避開 AST 規則；`io_uring` 未列入攔截。
+- 用 `##` / `#` 搭配系統標頭巨集，可讓部分程式碼避開 AST 規則與 AST / PDG 比對。
 - `--allow-unprivileged` 模式下沒有降權。
 
 ## 關於 `samples/submissions/henry.cpp`
