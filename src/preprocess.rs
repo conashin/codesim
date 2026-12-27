@@ -9,10 +9,10 @@
 //! submission's own files are taken from its output.
 use crate::directives::{normalize, scan, Directive};
 use crate::lang::Lang;
-use crate::sandbox::{Build, CopiedFile, Sandbox};
+use crate::sandbox::{read_untrusted, Build, CopiedFile, Sandbox};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -368,25 +368,26 @@ fn write(dir: &Path, rel: &Path, text: &[u8]) -> Result<PathBuf, Failure> {
 fn preprocess(sb: &Sandbox, lang: Lang, dir: &Path, rel: &Path, extra: &[&str]) -> Result<Vec<u8>, Failure> {
     let (cc, std) = if lang == Lang::C { ("gcc", "-std=c11") } else { ("g++", "-std=c++11") };
     let source = format!("./{}", rel.to_string_lossy());
+    // `dir` is read-only to the compiler; the result goes to a directory of its own
+    let out_dir = sb.scratch_dir("pp_out").map_err(|e| Failure::Broken(e.to_string()))?.0;
+    let out = out_dir.join("codesim.ii");
+    let out_arg = out.to_string_lossy();
     let mut cmd = vec![cc, std, "-O2", "-E"];
     cmd.extend(extra);
-    cmd.extend(["-o", "codesim.ii", &source]);
+    cmd.extend(["-o", &out_arg, &source]);
     let (rc, log) = sb.run_tool(&cmd, dir, WALL_SEC);
+    // the throw-away directory must not reach the report
+    let log = log.replace(&format!("{}/", out_dir.display()), "");
+    // the output is written by an unprivileged process: never follow a link it left there
+    let bytes = read_untrusted(&out, MAX_OUTPUT);
+    let _ = fs::remove_dir_all(&out_dir);
     if rc != Some(0) {
         return Err(Failure::Broken(format!("預處理失敗：{}", log.lines().next().unwrap_or("逾時或無法啟動"))));
     }
-    let out = dir.join("codesim.ii");
-    let mut bytes = Vec::new();
-    // the output is written by an unprivileged process: never follow a link it left there
-    if !fs::symlink_metadata(&out)?.is_file() {
-        return Err(Failure::Broken("預處理結果不是一般檔案".into()));
-    }
-    fs::File::open(&out)?.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
-    fs::remove_file(&out)?;
-    if bytes.len() as u64 > MAX_OUTPUT {
-        return Err(Failure::Unfaithful("預處理結果過大"));
-    }
-    Ok(bytes)
+    bytes.map_err(|e| match e.kind() {
+        ErrorKind::FileTooLarge => Failure::Unfaithful("預處理結果過大"),
+        _ => Failure::Broken(format!("無法讀取預處理結果：{e}")),
+    })
 }
 
 fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {

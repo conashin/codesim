@@ -65,7 +65,7 @@ struct Cli {
     /// 只編譯與靜態分析，不執行受測程式
     #[arg(long)]
     static_only: bool,
-    /// 允許 clone/clone3（多執行緒作業才需要）
+    /// 允許 clone（多執行緒作業才需要）
     #[arg(long)]
     allow_threads: bool,
     /// 無法降權（非 root）時仍然執行；提交可讀取執行者的檔案，僅限可信任的提交
@@ -94,11 +94,16 @@ fn options(cli: &Cli) -> Result<engine::Options> {
 }
 
 fn main() -> Result<()> {
-    // internal: the sandboxed libclang process (see astworker.rs)
+    // internal: the sandboxed libclang process (see astworker.rs) and the init process of a PID
+    // namespace (see sandbox.rs)
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == astworker::SUBCOMMAND) {
-        let job = args.next().and_then(|a| a.into_string().ok()).unwrap_or_default();
-        return astworker::worker_main(&job);
+    match args.next() {
+        Some(a) if a == astworker::SUBCOMMAND => {
+            let job = args.next().and_then(|a| a.into_string().ok()).unwrap_or_default();
+            return astworker::worker_main(&job);
+        }
+        Some(a) if a == sandbox::INIT_SUBCOMMAND => return sandbox::init_main(args),
+        _ => {}
     }
     let cli = Cli::parse();
     let analysis = engine::analyze(&options(&cli)?, &|line| eprintln!("{line}"))?;
