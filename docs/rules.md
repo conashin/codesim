@@ -36,6 +36,36 @@ sudo ./target/release/codesim try --static-only --rules my-rules.json --json try
 
 （`syscall` 規則需要實際執行，試跑時拿掉 `--static-only`。）
 
+## 檢查題目的禁止事項
+
+刪去用不到的條目，存成 `ban.json`：
+
+```json
+{
+  "rules": [
+    { "id": "B01", "desc": "禁止 for 迴圈", "type": "ast", "kind": "ForStmt" },
+    { "id": "B02", "desc": "禁止 while / do 迴圈", "type": "regex", "pattern": "\\bwhile\\b" },
+    { "id": "B03", "desc": "禁止 range-for", "type": "ast", "kind": "CXXForRangeStmt" },
+    { "id": "B04", "desc": "必須使用遞迴", "type": "ast", "kind": "RECURSION", "action": "require" },
+    { "id": "B05", "desc": "禁止 <algorithm>", "type": "regex", "on": "raw", "pattern": "#\\s*include\\s*<algorithm>" },
+    { "id": "B06", "desc": "禁止 STL 容器", "type": "regex", "pattern": "\\b(vector|map|set|list|deque|stack|queue)\\b" },
+    { "id": "B07", "desc": "禁止 C 字串函式", "type": "ast", "kind": "CallExpr", "spelling_regex": "^(strcpy|strlen|strcat|strcmp)$" }
+  ]
+}
+```
+
+只查規則、不執行學生程式：
+
+```bash
+sudo ./codesim submissions --static-only --rules ban.json --out report.xlsx
+```
+
+- 仍至少需要兩份提交。
+- 要保留內建禁令，請併入同一個檔案。
+- 禁止執行期行為（如開檔寫入）須用 `syscall` 規則，並拿掉 `--static-only`。
+- 「禁止全域變數」、「函式行數上限」這類要求目前無法表達。
+- 按名稱比對會誤判（例如變數命名為 `set`），樣板內的呼叫也可能漏掉。違規請回原始碼確認。
+
 ## 檔案格式
 
 ```json
