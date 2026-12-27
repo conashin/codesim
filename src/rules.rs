@@ -240,7 +240,7 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
     }
     let sp_re = rule.spelling_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
     let mut seen = std::collections::HashSet::new();
-    let own = tree.user_func_usrs();
+    let own = tree.emitted_func_usrs();
     for n in &tree.nodes {
         if norm_kind(&n.kind) != want {
             continue;
@@ -472,6 +472,24 @@ void use(int *p) {
 }";
         let Some(hits) = r03(src) else { return };
         assert_eq!(hits, [5, 7, 8, 10]);
+    }
+
+    #[test]
+    fn r03_is_not_fooled_by_an_inline_only_definition() {
+        let src = "extern \"C\" __attribute__((gnu_inline)) inline void qsort(int *, int) {}
+void use(int *p) {
+    qsort(p, 1);
+}
+namespace me {
+inline void sort(int *, int) {}
+}
+static inline void stable_sort(int *, int) {}
+void mine(int *p) {
+    me::sort(p, 1);
+    stable_sort(p, 1);
+}";
+        let Some(hits) = r03(src) else { return };
+        assert_eq!(hits, [3]);
     }
 
     fn one(extra: &str) -> Result<RuleSet> {

@@ -29,6 +29,9 @@ pub struct Node {
     pub ref_usr: String,
     pub ref_kind: String,
     pub is_def: bool,
+    /// an inline definition with C linkage need not emit its symbol (`gnu_inline`, C99 `inline`),
+    /// so a call to that name can still reach libc
+    pub inline_c_def: bool,
     /// name of a `CallExpr` whose callee depends on a template parameter (`spelling` is empty then)
     pub callee: String,
     /// `CallExpr` and `OverloadedDeclRef`: the functions that may be meant, each as the USRs of the
@@ -147,6 +150,11 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
         let mut node =
             Node { kind, spelling: cx(clang_getCursorSpelling(cursor)), line, col, file, ..Default::default() };
         node.is_def = clang_isCursorDefinition(cursor) != 0;
+        if node.is_def && node.kind == "FunctionDecl" {
+            node.inline_c_def = clang_Cursor_isFunctionInlined(cursor) != 0
+                && clang_getCursorLinkage(cursor) == CXLinkage_External
+                && cx(clang_Cursor_getMangling(cursor)) == node.spelling;
+        }
         if clang_isDeclaration(clang_getCursorKind(cursor)) != 0 {
             node.usr = cx(clang_getCursorUSR(cursor));
         }
@@ -295,6 +303,12 @@ impl Tree {
 
     pub fn user_func_usrs(&self) -> HashSet<&str> {
         self.functions().into_iter().map(|i| self.nodes[i].usr.as_str()).filter(|u| !u.is_empty()).collect()
+    }
+
+    /// Like `user_func_usrs`, but only definitions that are sure to be what a call runs.
+    pub fn emitted_func_usrs(&self) -> HashSet<&str> {
+        let defs = self.functions().into_iter().filter(|&i| !self.nodes[i].inline_c_def);
+        defs.map(|i| self.nodes[i].usr.as_str()).filter(|u| !u.is_empty()).collect()
     }
 
     /// Children with transparent wrapper nodes (implicit casts, parentheses) flattened away.
