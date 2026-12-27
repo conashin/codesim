@@ -1,6 +1,6 @@
 # 規則檔參考
 
-作業規則檢查「有沒有照題目要求寫」，結果列在「規則總覽」「規則違規明細」兩個工作表，**不影響相似度分數與判定**。本文以 v2.0.0 為準。
+作業規則檢查「有沒有照題目要求寫」，結果列在「規則總覽」「規則違規明細」兩個工作表，**不影響相似度分數與判定**。本文描述 `main` 分支；v2.0.0 不做下文的載入檢查（寫錯會靜默失效），請先試跑確認。
 
 ## 使用方式
 
@@ -18,15 +18,23 @@ sudo ./target/release/codesim submissions --tests tests --rules my-rules.json --
 
 ### 寫新規則前先知道
 
-以下情況**不會有任何錯誤訊息**：
+下列情況載入時直接報錯（停用的規則也檢查）：
+
+- 最外層或規則內的未知欄位（`_` 開頭者視為註解）
+- `id` 重複
+- `ast` 規則缺 `kind` 或 `kind` 不存在
+- `regex` 規則缺 `pattern`
+
+以下仍**不會有任何錯誤訊息**：
 
 | 寫錯的地方 | 結果 |
 |---|---|
-| 欄位名打錯（如 `spelling_regx`） | 該條件被忽略，規則比對到更多東西 |
-| `kind` 打錯（如 `GOTO`） | `forbid` 永遠通過、`require` 永遠違規 |
-| 最外層 `rules` 打錯 | 載入 0 條規則 |
-| `id` 重複 | 報告與 JSON 只留下後面那條的結果 |
-| `regex` 規則沒寫 `pattern` | 比對到空白行 |
+| `spelling`、`operator` 或 regex 內容寫錯 | `forbid` 永遠通過、`require` 永遠違規 |
+| `lint` 規則沒寫 `pattern` | 永遠比不到 |
+| `syscall` 規則兩個 regex 都沒寫 | 比到所有系統呼叫 |
+| `severity` 拼錯 | 當成 `warning` |
+| `on` 拼錯 | 當成 `clean` |
+| `langs` 拼錯（如 `C++`） | 該語言的提交一律「不適用」 |
 
 因此新規則請先用一份**應該違規**與一份**應該通過**的程式試跑：
 
@@ -83,7 +91,7 @@ sudo ./codesim submissions --static-only --rules ban.json --out report.xlsx
 }
 ```
 
-JSON 字串裡的反斜線要寫兩次（`\\s`、`\\b`）。其他最外層欄位（如 `_說明`）會被忽略。
+JSON 字串裡的反斜線要寫兩次（`\\s`、`\\b`）。`_` 開頭的欄位（如 `_說明`）可放在最外層或規則內當註解。
 
 ## 共用欄位
 
@@ -111,7 +119,7 @@ JSON 字串裡的反斜線要寫兩次（`\\s`、`\\b`）。其他最外層欄�
 | `spelling_regex` | 名稱符合 regex；要整個名稱相符請加 `^…$` |
 | `operator` | 運算子，只用於三種運算子節點 |
 
-`kind` 不分大小寫與底線：`ArraySubscriptExpr` 與 `ARRAY_SUBSCRIPT_EXPR` 相同。**例外**：複合指定（`+=` 等）要寫 `CompoundAssignOperator`，`COMPOUND_ASSIGNMENT_OPERATOR` 無效。
+`kind` 不分大小寫與底線：`ArraySubscriptExpr` 與 `ARRAY_SUBSCRIPT_EXPR` 相同。**例外**：只認 clang 名稱，例如複合指定（`+=` 等）要寫 `CompoundAssignOperator`；寫 `COMPOUND_ASSIGNMENT_OPERATOR`、`CONSTRUCTOR` 這類 Python 綁定名稱會報錯並提示正確名稱。
 
 | 類別 | 常用 `kind` |
 |---|---|
@@ -141,7 +149,7 @@ JSON 字串裡的反斜線要寫兩次（`\\s`、`\\b`）。其他最外層欄�
 
 | 欄位 | 預設 | 說明 |
 |---|---|---|
-| `pattern` | 實務上必填 | [Rust regex](https://docs.rs/regex/latest/regex/#syntax) 語法；不支援前後查找與反向參照 |
+| `pattern` | 必填 | [Rust regex](https://docs.rs/regex/latest/regex/#syntax) 語法；不支援前後查找與反向參照 |
 | `on` | `clean` | `raw` 比對原始檔；其他任何值都視為 `clean` |
 
 `clean` 會先做三件事，寫 `pattern` 時要配合：
