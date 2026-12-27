@@ -14,7 +14,7 @@
     {
       "id": "R03",
       "desc": "禁止使用內建排序 (std::sort / qsort / stable_sort)，須自行實作",
-      "type": "ast", "kind": "CALL_EXPR", "spelling_regex": "^(sort|qsort|stable_sort)$", "action": "forbid", "severity": "error"
+      "type": "ast", "kind": "CALL_EXPR", "spelling_regex": "^(sort|qsort|stable_sort)$", "action": "forbid", "ignore_own": true, "severity": "error"
     },
     {
       "id": "R04",

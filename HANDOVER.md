@@ -134,10 +134,14 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - libclang 改在沙箱內的子行程執行（`codesim __ast-worker`，無網路、`nobody`、rlimit），主行程不載入 libclang；Python 版在主行程內解析。樹超過 2000 層或整份解析失敗時，AST 規則回報「無法分析」。
 - libclang 解析的是 g++ 預處理後的副本（`preprocess.rs`），Python 版直接解析原始檔：第一段由 `g++ -E` 決定條件分支，第二段展開提交自身的巨集；系統標頭的巨集仍交給 libclang。行號與原始檔一致，欄號可能略有出入。
 - 提交含 `#line` 或行標記指示詞、原始字串內含行標記樣式、或同一行在多次引入間展開不同時，只有「禁止且已發現」的 AST 違規照常回報，其餘一律「無法分析」。
+- AST 的 `CallExpr` 名稱比對：引數型別相依於樣板參數時（`std::sort(a, a + n)`），名稱取自 `OverloadedDeclRef`；Python 版比對空字串而漏判。
+- R03 加上 `ignore_own`：呼叫只可能落在提交自己定義的函式時不算違規；Python 版只看名稱，學生自己寫的 `sort` 也判違規。C 連結的 `inline` 定義（`gnu_inline`、C99 `inline`）可能不產生符號、呼叫落到 libc，不算提交自己的定義。
 - 規則檔載入時嚴格檢查，下列情況直接報錯（含停用的規則）：最外層或規則內的未知欄位（`_` 開頭者視為註解）、`id` 重複、`ast` 規則缺 `kind` 或 `kind` 不存在、`regex` 規則缺 `pattern`。Python 版忽略未知欄位且不查 `id` 與 `pattern`。
 - `kind` 只認 clang 名稱（不分大小寫與底線）：`COMPOUND_ASSIGNMENT_OPERATOR`、`CONSTRUCTOR`、`DESTRUCTOR` 等與 clang 名稱不同的 Python 綁定名稱，Python 版可用，Rust 版報錯並提示正確名稱。
 
 ## 9. 已知風險
+- `ignore_own` 只能依樣板定義處查得到的候選判斷：定義一個自己的 `sort` 樣板或函式後，在另一個樣板內以相依引數呼叫不加限定的 `sort(v.begin(), v.end())`，實例化時 ADL 仍可能選到 `std::sort`，R03 不會回報。
+- 物件型別相依的成員呼叫（樣板參數 `T &l` 的 `l.sort()`）libclang 不給名稱，名稱類規則抓不到；樣板內相依的遞迴呼叫，`RECURSION` 也認不出。兩者 Python 版亦然。
 - 用 `##` / `#` 把系統標頭巨集組成名稱（如 `XCAT(SEL_, INT_MAX)`），g++ 與 libclang 的展開仍會不同，可藏住程式碼（已實測）。
 - lint（clang-tidy、cppcheck）仍以各自的預處理器讀原始檔。
 - glibc 的 C 巨集會帶進下標：只呼叫 `isdigit(c)` 的 C 程式被 R01 判違規（未與 Python 版比對）。
