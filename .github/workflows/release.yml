@@ -42,6 +42,8 @@ jobs:
           name="codesim-$VERSION-linux-$ARCH"
           mkdir -p "dist/$name"
           cp target/release/codesim rules.default.json README.md LICENSE "dist/$name/"
+          # README links into docs/, so the archive keeps the same layout
+          cp -r docs "dist/$name/"
           tar -C dist --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

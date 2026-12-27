@@ -1,0 +1,171 @@
+# 使用手冊
+
+本文以 v2.0.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
+
+> 提交是**不受信任的程式碼**。建議在專用虛擬機或用完即丟的環境執行。
+
+## 1. 取得程式
+
+先安裝相依套件（[README「相依套件」](../README.md#相依套件)），再擇一。
+
+**預建執行檔**（需 glibc 2.39 以上，例如 Ubuntu 24.04；aarch64 把檔名中的 `x86_64` 換掉）：
+
+```bash
+curl -LO https://github.com/conashin/codesim/releases/download/v2.0.0/codesim-2.0.0-linux-x86_64.tar.gz
+```
+
+```bash
+curl -LO https://github.com/conashin/codesim/releases/download/v2.0.0/SHA256SUMS
+```
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+```bash
+tar -xzf codesim-2.0.0-linux-x86_64.tar.gz
+```
+
+**自行建置**（Rust 1.89 以上），執行檔在 `target/release/codesim`：
+
+```bash
+cargo build --release
+```
+
+以下以 `./codesim` 代表執行檔路徑。
+
+## 2. 準備輸入
+
+```
+submissions/
+  alice.cpp          單一檔案 = 一份提交，名稱為 alice
+  bob/               一個資料夾 = 一份提交，名稱為 bob
+    main.cpp
+    util.h
+tests/
+  01.in  01.out
+  02.in  02.ans
+```
+
+**提交**
+
+- 原始檔 `.cpp` `.cc` `.cxx` `.c++`（C++11）、`.c`（C11）、`.py`；標頭 `.h` `.hpp` `.hh` `.hxx`。
+- 資料夾內的原始檔一起編譯；只要含一個 C++ 檔，整份視為 C++。Python 只支援單一檔案。
+- 最上層以 `.` 開頭的項目略過，符號連結不跟隨。
+- 名稱不可重複（`alice.cpp` 與 `alice/` 不能並存），至少要兩份。
+
+**測資**
+
+- 輸入為 `*.in`，預期輸出為同名 `.out`（其次 `.ans`），可省略。
+- 有預期輸出才能判斷 AC / WA 與「共同錯誤」。
+- 比對輸出時忽略行尾空白與結尾空行。
+- 不給 `--tests` 時，以空輸入執行一次。
+
+執行前收緊權限，避免提交讀到答案或他人作業（root 仍可讀取）：
+
+```bash
+chmod -R go-rwx submissions tests
+```
+
+## 3. 執行
+
+```bash
+sudo ./codesim submissions --tests tests --out report.xlsx
+```
+
+常見情境：
+
+| 需求 | 加上的參數 |
+|---|---|
+| 只要靜態比對，不執行學生程式 | `--static-only` |
+| 人數多，想快一點 | `--no-valgrind`（少兩項行為指標） |
+| 題目運算量大 | `--cpu 5 --wall 15` |
+| 多執行緒作業 | `--allow-threads` |
+| 自訂作業規則 | `--rules my-rules.json` |
+| 同時要給腳本讀 | `--json report.json --out report.xlsx` |
+
+進度分六步：探索、建立沙箱、編譯、lint 與 AST、執行、比對。第 2 步若出現「注意：」，代表有防護或指標缺項，請先讀完再採信結果。
+
+## 4. 參數
+
+`./codesim [參數] <提交資料夾>`
+
+| 參數 | 預設 | 範圍與說明 |
+|---|---|---|
+| `--tests DIR` | 無 | 測資資料夾，須至少有一個 `*.in` |
+| `--rules FILE` | 內建規則 | 整份取代內建規則 |
+| `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
+| `--json FILE` | 無 | JSON 摘要 |
+| `--jobs N` | CPU 數 | 平行執行數 |
+| `--cpu 秒` | `2` | 整數 1–3600，每次執行的 CPU 上限 |
+| `--wall 秒` | `6` | 大於 0、至多 3600，每次執行的實際時間上限 |
+| `--mem MB` | `512` | 1–1048576 |
+| `--mutate N` | `3` | 用前 N 組測資產生變異輸入（空輸入、截半、首數 +3 或歸零、正負反轉、夾雜字元）；`0` 關閉 |
+| `--no-valgrind` | | 不做 callgrind 剖析 |
+| `--no-lint` | | 不執行 lint |
+| `--static-only` | | 只編譯與靜態分析 |
+| `--allow-threads` | | 放行 `clone` / `clone3`（也會放行行程複製） |
+| `--allow-unprivileged` | | 無法降權時仍執行；提交能讀你能讀的任何檔案，**僅限可信任的提交** |
+| `--help`、`--version` | | |
+
+固定上限（不可調整）：輸出檔 64 MB、開啟檔案數 64、比對用的標準輸出取前 1 MB、編譯 60 秒。
+
+暫存目錄：以 root 執行為 `/var/lib/codesim`，否則為 `~/.cache/codesim`。libclang 不在預設路徑時，用環境變數 `LIBCLANG_PATH` 指定目錄。
+
+## 5. 結果
+
+### Excel
+
+工作表說明與判讀方式見 [README「報告怎麼讀」](../README.md#報告怎麼讀)。「設定」的權重與門檻可直接修改，分數與判定會重算。
+
+每次執行的狀態：
+
+| 狀態 | 意義 |
+|---|---|
+| AC / WA | 與預期輸出相同 / 不同 |
+| OK | 正常結束，但沒有預期輸出可比 |
+| RE | 非零結束碼或收到訊號 |
+| TLE | 超過 CPU 或實際時間上限 |
+
+系統呼叫極多的程式（預設上限下約十幾萬次）可能因追蹤耗時而 TLE，可調高 `--cpu`、`--wall`。
+
+### JSON
+
+主要欄位：
+
+| 路徑 | 內容 |
+|---|---|
+| `submissions.<名稱>.build_ok`、`build_log` | 編譯結果 |
+| `submissions.<名稱>.tests.<測資>.status` | 上表狀態 |
+| `submissions.<名稱>.rules.<ID>` | `status`、`count`、`hits`、`note` |
+| `submissions.<名稱>.error_violations`、`warning_violations` | 違反的規則數 |
+| `pairs[]` | `a`、`b`、`static`、`behaviour`、`overall`、`static_z`、`verdict`、`regions` |
+| `sandbox` | 本次實際啟用的防護與注意事項 |
+
+列出需要注意的配對（需安裝 `jq`）：
+
+```bash
+jq -r '.pairs[] | select(.verdict != "正常") | [.a, .b, .overall, .verdict] | @tsv' report.json
+```
+
+列出有 error 級違規的提交與規則：
+
+```bash
+jq -r '.submissions | to_entries[] | select(.value.error_violations > 0) | [.key, ([.value.rules | to_entries[] | select(.value.status == "違規" and .value.severity == "error") | .key] | join(","))] | @tsv' report.json
+```
+
+**結束碼**只反映程式本身有沒有跑完：有違規或高度可疑的配對時仍為 0，需要自動判斷請讀 JSON。
+
+`report.xlsx` 與 JSON 含學生的程式碼與執行訊息，屬個人資料：限制存取，不要提交到版本庫。
+
+## 6. 常見問題
+
+| 訊息或現象 | 處理 |
+|---|---|
+| `無法降權執行…` | 以 `sudo` 執行，並確認有 `nobody` 帳號與 `setpriv` |
+| `至少需要 2 份提交才能比對` | 檢查資料夾層次與副檔名 |
+| `重複的提交名稱` | 改名，單檔與資料夾不可同名 |
+| `內找不到任何 *.in 測資` | 測資副檔名須為 `.in` |
+| `無法載入 libclang` | 安裝 `libclang-dev` 或設定 `LIBCLANG_PATH`；否則 AST 規則為「無法分析」 |
+| `找不到 strace` | 安裝後重跑；沒有它就**不攔截系統呼叫** |
+| 多執行緒程式全部 RE | 加 `--allow-threads` |
