@@ -1,7 +1,6 @@
 # codesim — 專案指引（給 Claude Code）
 
 C++11 作業的程式碼相似度檢查器，Rust 實作，**只支援 Linux（x86_64、aarch64）**。
-開始任何工作前先讀 `HANDOVER.md`（現況、設計決策、待辦）。
 
 ## 指令
 - 建置：`cargo build --release`
@@ -16,7 +15,7 @@ C++11 作業的程式碼相似度檢查器，Rust 實作，**只支援 Linux（x
 - libclang 只在沙箱內的子行程載入（`astworker.rs`），主行程不得解析學生檔案；子行程回傳的樹視為不可信資料。
 - Excel 中寫入學生程式碼、regex、stderr 一律用 `write_string`，不可被當成公式。
 - 分數與判定在 Excel 內必須是公式（權重、門檻讀『設定』工作表），同時用 `set_result` 寫入 Rust 算出的值。
-- 行為要與 `reference/python/` 一致；有意的差異記在 `HANDOVER.md` 的「與 Python 版的差異」。
+- 行為要與 `reference/python/` 一致；有意的差異須在 PR 描述中說明。
 
 ## 公開 repo 與密鑰
 - 絕不提交權杖、金鑰、`.env`、個人路徑、真實學生資料。`samples/` 內全是虛構資料。

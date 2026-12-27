@@ -210,7 +210,7 @@ cargo test
 sudo -E env "PATH=$PATH" cargo test --release --test sandbox --test samples -- --ignored
 ```
 
-`reference/python/` 是改寫前的 Python 版；有意的行為差異記在 [`HANDOVER.md`](HANDOVER.md)。
+`reference/python/` 是改寫前的 Python 版。
 
 ## 授權
 

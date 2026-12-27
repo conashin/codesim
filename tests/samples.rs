@@ -1,4 +1,4 @@
-//! Expected behaviour on `samples/` (HANDOVER.md §6).
+//! Expected behaviour on `samples/`.
 //! The full run executes the samples and needs root:
 //!   sudo -E cargo test --release --test samples -- --ignored
 use serde_json::Value;
@@ -105,6 +105,6 @@ fn full_run_blocks_and_flags_the_expected_submissions() {
     assert!(names.iter().any(|n| n.starts_with("unlink")), "{names:?}");
     assert_eq!(status(&v, "henry", "R09"), "違規");
 
-    // the four pairs of HANDOVER.md §7, and nobody else
+    // the four pairs expected in the samples, and nobody else
     assert_eq!(flagged(&v), ["alice-bob", "alice-carol", "bob-carol", "frank-grace"]);
 }
