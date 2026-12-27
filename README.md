@@ -40,6 +40,8 @@ cargo build --release
 
 ## 用法
 
+完整的操作步驟、參數範圍、輸出格式與常見問題見 [使用手冊](docs/usage.md)。
+
 ```bash
 sudo ./target/release/codesim samples/submissions --tests samples/tests --out report.xlsx
 ```
@@ -87,6 +89,8 @@ chmod -R go-rwx submissions tests
 | `--allow-threads` | | 放行 `clone`（多執行緒作業才需要；也會放行行程複製） |
 
 ## 規則檔
+
+各欄位的完整說明、已知的漏判與誤判見 [規則檔參考](docs/rules.md)。
 
 不指定 `--rules` 時使用內建的 [`rules.default.json`](rules.default.json)。建議複製一份再修改：
 
