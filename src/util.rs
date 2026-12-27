@@ -96,6 +96,15 @@ pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// Run `work` on its own thread and fail, instead of hanging the test run, when it takes too long.
+#[cfg(test)]
+pub fn within<T: Send + 'static>(seconds: u64, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    rx.recv_timeout(std::time::Duration::from_secs(seconds))
+        .unwrap_or_else(|e| panic!("not finished after {seconds} s ({e})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

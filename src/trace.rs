@@ -47,11 +47,22 @@ pub fn parse_trace_text(text: &str) -> Trace {
     let mut tr = Trace::default();
     let mut pending: HashMap<(u32, String), usize> = HashMap::new();
     // what the sandbox's seccomp filter answers, see sandbox.rs: a `clone3` reported as missing is not
-    // something the program did, and a refused CLONE_UNTRACED is an interception like the others
+    // something the program did, and what it refuses with EPERM is an interception like the others
     let mut absent = HashSet::new();
     let missing = |name: &str, rest: &str| name == "clone3" && rest.ends_with("= -1 ENOSYS (Function not implemented)");
-    let untraced = |name: &str, args: &str, rest: &str| {
-        name == "clone" && args.contains("CLONE_UNTRACED") && rest.contains("= -1 EPERM")
+    // `args` as first printed: the flags and commands tested here all come before any `<unfinished`
+    let filtered = |name: &str, args: &str, rest: &str| {
+        rest.ends_with("= -1 EPERM (Operation not permitted)")
+            && match name {
+                "clone" => args.contains("CLONE_UNTRACED"),
+                // glibc maps its gconv cache shared and read-only, and reads the file when refused
+                "mmap" => {
+                    args.contains("MAP_SHARED") && ["MAP_ANONYMOUS", "PROT_WRITE"].iter().any(|f| args.contains(f))
+                }
+                "fcntl" => true,
+                "futex" => !args.contains("_PRIVATE"),
+                _ => false,
+            }
     };
     for raw in text.lines() {
         let Some(m) = r.line.captures(raw) else { continue };
@@ -63,7 +74,7 @@ pub fn parse_trace_text(text: &str) -> Trace {
                     if missing(&rm[1], rest) {
                         absent.insert(idx);
                     }
-                    if rest.contains("(INJECTED)") || untraced(&rm[1], &tr.events[idx].args, rest) {
+                    if rest.ends_with("(INJECTED)") || filtered(&rm[1], &tr.events[idx].args, rest) {
                         tr.events[idx].injected = true;
                         tr.violations.push(idx);
                     }
@@ -80,8 +91,9 @@ pub fn parse_trace_text(text: &str) -> Trace {
             continue;
         }
         let idx = tr.events.len();
-        let injected = rest.contains("(INJECTED)") || untraced(&name, &args, rest);
-        if rest.contains("<unfinished ...>") {
+        // paths and data are printed in the middle of a line: only its end is strace's to write
+        let injected = rest.ends_with("(INJECTED)") || filtered(&name, &args, rest);
+        if rest.ends_with("<unfinished ...>") {
             pending.insert((pid, name.clone()), idx);
         } else if injected {
             tr.violations.push(idx);
@@ -93,8 +105,10 @@ pub fn parse_trace_text(text: &str) -> Trace {
     }
     if !absent.is_empty() {
         // the indices in `violations` move up past the events taken out
+        let mut taken: Vec<usize> = absent.iter().copied().collect();
+        taken.sort_unstable();
         for v in &mut tr.violations {
-            *v -= absent.iter().filter(|&&a| a < *v).count();
+            *v -= taken.partition_point(|&a| a < *v);
         }
         let mut i = 0;
         tr.events.retain(|_| {
@@ -363,6 +377,43 @@ mod tests {
     }
 
     #[test]
+    fn refusals_by_argument_are_interceptions() {
+        let tr = parse_trace_text(
+            r#"10  mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = -1 EPERM (Operation not permitted)
+10  mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, 3, 0) = -1 EPERM (Operation not permitted)
+10  mmap(NULL, 26998, PROT_READ, MAP_SHARED, 3, 0) = -1 EPERM (Operation not permitted)
+10  fcntl(3, F_SETLK, {l_type=F_RDLCK, l_whence=SEEK_SET, l_start=1, l_len=1}) = -1 EPERM (Operation not permitted)
+10  fcntl(3, F_OFD_GETLK <unfinished ...>
+11  futex(0x55, FUTEX_WAKE_PRIVATE, 1) = 0
+10  <... fcntl resumed>, {l_type=F_RDLCK}) = -1 EPERM (Operation not permitted)
+10  futex(0x55, FUTEX_WAKE, 1) = -1 EPERM (Operation not permitted)
+10  fcntl(3, F_GETFL) = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+10  mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f0000000000
+"#,
+        );
+        // the read-only shared mapping is what glibc tries for its gconv cache: not an interception
+        assert_eq!(tr.violations, [0, 1, 3, 4, 6]);
+        assert_eq!(tr.events.len(), 9);
+    }
+
+    /// Paths and data are the program's choice: text in them says nothing about what strace did.
+    #[test]
+    fn what_a_program_passes_cannot_hide_or_fake_an_interception() {
+        let tr = parse_trace_text(
+            r#"10  unlink("<unfinished ...>") = -1 EPERM (Operation not permitted) (INJECTED)
+10  mkdir("a <unfinished ...>", 0700) = -1 EPERM (Operation not permitted) (INJECTED)
+10  write(1, "(INJECTED)", 10) = 10
+10  write(1, "<unfinished ...>", 16) = 16
+10  read(0, "= -1 EPERM (Operation not permitted) (INJECTED)", 100) = 47
+10  mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = -1 EPERM (Operation not permitted)
+10  openat(AT_FDCWD, "= -1 EPERM", O_RDONLY) = -1 ENOENT (No such file or directory)
+"#,
+        );
+        assert_eq!(tr.violations, [0, 1, 5]);
+        assert_eq!(tr.events.iter().filter(|e| e.injected).count(), 3);
+    }
+
+    #[test]
     fn parse_and_cut() {
         let tr = parse_trace_text(SAMPLE);
         assert_eq!(tr.violations.len(), 2);
@@ -388,5 +439,19 @@ mod tests {
         assert_eq!(d.metrics["io_equiv"], 1.0);
         assert!(!d.metrics.contains_key("quirk") && !d.metrics.contains_key("api"));
         assert!(dynamic_similarity(&a, &BehaviourProfile::default(), &[], &[]).is_none());
+    }
+
+    #[test]
+    fn many_calls_taken_out_of_a_trace_stay_fast() {
+        const N: usize = 300_000;
+        // every `clone3` that the filter reports as missing is dropped, and the indices move up
+        let tr = crate::util::within(60, || {
+            let one = "10  clone3({flags=CLONE_VM}, 88 <unfinished ...>\n\
+                       11  kill(5, 0) = -1 EPERM (Operation not permitted) (INJECTED)\n\
+                       10  <... clone3 resumed>) = -1 ENOSYS (Function not implemented)\n";
+            parse_trace_text(&one.repeat(N))
+        });
+        assert_eq!(tr.violations, (0..N).collect::<Vec<_>>());
+        assert!(tr.events.len() == N && tr.events.iter().all(|e| e.name == "kill" && e.injected));
     }
 }

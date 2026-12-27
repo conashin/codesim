@@ -41,9 +41,12 @@ struct Cli {
     /// 輸出 JSON 摘要
     #[arg(long, value_name = "FILE")]
     json: Option<PathBuf>,
-    /// 平行執行數（預設為 CPU 數）
+    /// 平行的編譯與 lint 數（預設為 CPU 數）
     #[arg(long)]
     jobs: Option<usize>,
+    /// 同時執行的受測程式數，不超過 --jobs；大於 1 較快，但提交之間仍有通道可傳資料
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    run_jobs: usize,
     /// 每次執行 CPU 秒數上限
     #[arg(long, default_value_t = 2)]
     cpu: u64,
@@ -84,6 +87,7 @@ fn options(cli: &Cli) -> Result<engine::Options> {
         rules: cli.rules.clone(),
         limits: sandbox::Limits { cpu_sec: cli.cpu, wall_sec: cli.wall, mem_mb: cli.mem, ..Default::default() },
         jobs: cli.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        run_jobs: cli.run_jobs,
         mutate: cli.mutate,
         valgrind: !cli.no_valgrind,
         lint: !cli.no_lint,

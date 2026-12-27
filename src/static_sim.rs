@@ -224,59 +224,122 @@ pub fn winnow(norm: &[&str], k: usize, w: usize) -> HashSet<u64> {
     fp
 }
 
-/// Greedy String Tiling with a hash index on `min_len`-grams. Returns (similarity, tiles (ia, ib, len)).
-pub fn gst(a: &[&str], b: &[&str], min_len: usize) -> (f64, Vec<(usize, usize, usize)>) {
+/// Work (positions looked at and tokens compared) that one pair may cost, a few seconds. Ordinary
+/// programs stay far below it; long repetitive ones would otherwise never finish.
+const GST_BUDGET: u64 = 2_000_000_000;
+
+pub struct Gst {
+    /// None when the budget ran out: a figure from part of the tiles would only understate the pair
+    pub similarity: Option<f64>,
+    /// (ia, ib, len), longest first; after a cut-off, the longest ones found until then
+    pub tiles: Vec<(usize, usize, usize)>,
+}
+
+/// Number the distinct tokens, so that runs compare as integers.
+fn intern<'a>(tokens: &[&'a str], ids: &mut HashMap<&'a str, u32>) -> Vec<u32> {
+    tokens
+        .iter()
+        .map(|t| {
+            let next = ids.len() as u32;
+            *ids.entry(t).or_insert(next)
+        })
+        .collect()
+}
+
+/// Greedy String Tiling with a hash index on `min_len`-grams: take all longest common unmarked
+/// runs, in order of their position in `a` then `b`, and repeat with what is left.
+///
+/// Each round looks only at runs that cannot be extended to the left, since a longest one never can:
+/// trying every start of a long run again is what makes repetitive code cubic.
+pub fn gst_within(a: &[&str], b: &[&str], min_len: usize, budget: u64) -> Gst {
     if a.len() < min_len || b.len() < min_len {
-        return (0.0, vec![]);
+        return Gst { similarity: Some(0.0), tiles: vec![] };
     }
-    let mut ma = vec![false; a.len()];
-    let mut mb = vec![false; b.len()];
+    let mut ids = HashMap::new();
+    let (a, b) = (intern(a, &mut ids), intern(b, &mut ids));
+    let mut index: HashMap<&[u32], Vec<usize>> = HashMap::new();
+    for (j, gram) in b.windows(min_len).enumerate() {
+        index.entry(gram).or_default().push(j);
+    }
+    // (start in `a`, places in `b` with the same first `min_len` tokens)
+    let starts: Vec<(usize, &[usize])> =
+        a.windows(min_len).enumerate().filter_map(|(i, g)| index.get(g).map(|js| (i, js.as_slice()))).collect();
+
+    let mut marked_a = vec![false; a.len()];
+    let mut marked_b = vec![false; b.len()];
     let mut tiles = Vec::new();
-    let mut index: HashMap<u64, Vec<usize>> = HashMap::new();
-    for j in 0..=b.len() - min_len {
-        index.entry(hash_gram(&b[j..j + min_len])).or_default().push(j);
-    }
-    let ha: Vec<u64> = (0..=a.len() - min_len).map(|i| hash_gram(&a[i..i + min_len])).collect();
-    loop {
+    let mut work = 0u64;
+    let mut finished = false;
+    'rounds: loop {
+        let free = |marked_a: &[bool], marked_b: &[bool], i: usize, j: usize| {
+            i < a.len() && j < b.len() && a[i] == b[j] && !marked_a[i] && !marked_b[j]
+        };
+        // the length of the longest run that is left
         let mut best = min_len - 1;
-        let mut matches: Vec<(usize, usize, usize)> = Vec::new();
-        for (i, h) in ha.iter().enumerate() {
-            if ma[i] {
+        for &(i, js) in &starts {
+            // a place already matched costs one step, not one per place it occurs at
+            work += 1 + if marked_a[i] { 0 } else { js.len() as u64 };
+            if work > budget {
+                break 'rounds;
+            }
+            if marked_a[i] {
                 continue;
             }
-            let Some(cands) = index.get(h) else { continue };
-            for &j in cands {
-                if mb[j] {
+            for &j in js {
+                let extends_left = i > 0 && j > 0 && free(&marked_a, &marked_b, i - 1, j - 1);
+                // to beat `best` the run must also match at that offset
+                if extends_left || !free(&marked_a, &marked_b, i, j) || !free(&marked_a, &marked_b, i + best, j + best)
+                {
                     continue;
                 }
                 let mut k = 0;
-                while i + k < a.len() && j + k < b.len() && a[i + k] == b[j + k] && !ma[i + k] && !mb[j + k] {
+                while free(&marked_a, &marked_b, i + k, j + k) {
                     k += 1;
                 }
-                if k > best {
-                    best = k;
-                    matches.clear();
-                    matches.push((i, j, k));
-                } else if k == best && k >= min_len {
-                    matches.push((i, j, k));
+                best = best.max(k);
+                work += k as u64;
+                if work > budget {
+                    break 'rounds;
                 }
             }
         }
-        if best < min_len || matches.is_empty() {
+        if best < min_len {
+            finished = true;
             break;
         }
-        for (i, j, k) in matches {
-            if ma[i..i + k].iter().any(|x| *x) || mb[j..j + k].iter().any(|x| *x) {
+        // mark the runs of that length; one that overlaps an earlier one is no longer free
+        for &(i, js) in &starts {
+            // a place already matched costs one step, not one per place it occurs at
+            work += 1 + if marked_a[i] { 0 } else { js.len() as u64 };
+            if work > budget {
+                break 'rounds;
+            }
+            if marked_a[i] {
                 continue;
             }
-            ma[i..i + k].iter_mut().for_each(|x| *x = true);
-            mb[j..j + k].iter_mut().for_each(|x| *x = true);
-            tiles.push((i, j, k));
+            for &j in js {
+                let extends_left = i > 0 && j > 0 && free(&marked_a, &marked_b, i - 1, j - 1);
+                if extends_left || !free(&marked_a, &marked_b, i + best - 1, j + best - 1) {
+                    continue;
+                }
+                let mut k = 0;
+                while k < best && free(&marked_a, &marked_b, i + k, j + k) {
+                    k += 1;
+                }
+                work += k as u64;
+                if k == best {
+                    marked_a[i..i + k].fill(true);
+                    marked_b[j..j + k].fill(true);
+                    tiles.push((i, j, k));
+                    break;
+                }
+            }
         }
     }
     let covered: usize = tiles.iter().map(|t| t.2).sum();
     tiles.sort_by_key(|x| std::cmp::Reverse(x.2));
-    (2.0 * covered as f64 / (a.len() + b.len()) as f64, tiles)
+    let similarity = finished.then(|| 2.0 * covered as f64 / (a.len() + b.len()) as f64);
+    Gst { similarity, tiles }
 }
 
 pub fn build_profile(lang: Lang, src: &str, feature_rules: &[(String, Regex)]) -> StaticProfile {
@@ -315,7 +378,8 @@ pub struct StaticScores {
     pub token_ngram: f64,
     pub winnow: f64,
     pub winnow_contain: f64,
-    pub gst: f64,
+    /// None when it could not be computed within `GST_BUDGET`
+    pub gst: Option<f64>,
     pub feature: f64,
     pub regions: Vec<Region>,
 }
@@ -332,20 +396,28 @@ pub fn static_similarity(a: &StaticProfile, b: &StaticProfile, idf: &HashMap<u64
     let frac = |n: usize| if n == 0 { 0.0 } else { inter.len() as f64 / n as f64 };
     let winnow_contain = frac(a.fingerprints.len()).max(frac(b.fingerprints.len()));
     let (na, nb) = (a.norm(), b.norm());
-    let (g, tiles) = gst(&na, &nb, GST_MIN);
+    let g = gst_within(&na, &nb, GST_MIN, GST_BUDGET);
     let fa: HashMap<&str, f64> = a.features.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let fb: HashMap<&str, f64> = b.features.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let regions = tiles
+    let regions = g
+        .tiles
         .iter()
         .take(5)
         .map(|&(ia, ib, k)| ((a.toks[ia].line, a.toks[ia + k - 1].line), (b.toks[ib].line, b.toks[ib + k - 1].line), k))
         .collect();
-    StaticScores { text, token_ngram, winnow, winnow_contain, gst: g, feature: cosine(&fa, &fb, false), regions }
+    let feature = cosine(&fa, &fb, false);
+    StaticScores { text, token_ngram, winnow, winnow_contain, gst: g.similarity, feature, regions }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (similarity, tiles) of a search that ran to the end
+    fn gst(a: &[&str], b: &[&str], min_len: usize) -> (f64, Vec<(usize, usize, usize)>) {
+        let g = gst_within(a, b, min_len, GST_BUDGET);
+        (g.similarity.unwrap(), g.tiles)
+    }
 
     #[test]
     fn clean_and_tokenize() {
@@ -372,7 +444,8 @@ mod tests {
         let b = build_profile(Lang::Cpp, "int main(){int s=0;for(int k=0;k<99;k++){s+=k*7;}return s;}", &f);
         let idf = cohort_idf([&a, &b].into_iter());
         let s = static_similarity(&a, &b, &idf);
-        assert!((s.token_ngram - 1.0).abs() < 1e-9 && (s.gst - 1.0).abs() < 1e-9 && (s.winnow - 1.0).abs() < 1e-9);
+        assert!((s.token_ngram - 1.0).abs() < 1e-9 && (s.winnow - 1.0).abs() < 1e-9);
+        assert!((s.gst.unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -385,10 +458,128 @@ mod tests {
     }
 
     #[test]
+    fn gst_out_of_budget_gives_no_score() {
+        // tiles of 30, 20 and 10 tokens between separators that occur on one side only
+        let words: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();
+        let w: Vec<&str> = words.iter().map(String::as_str).collect();
+        let a = [&w[..30], &["|"], &w[30..50], &["|"], &w[50..]].concat();
+        let b = [&w[..30], &["#"], &w[30..50], &["#"], &w[50..]].concat();
+        let full = gst_within(&a, &b, 8, GST_BUDGET);
+        assert_eq!(full.tiles, [(0, 0, 30), (31, 31, 20), (52, 52, 10)]);
+        // with less, what was found is the start of the full answer and there is no score
+        let mut partial = 0;
+        for budget in 0..1000 {
+            let g = gst_within(&a, &b, 8, budget);
+            assert_eq!(g.tiles[..], full.tiles[..g.tiles.len()], "{budget}");
+            if g.similarity.is_some() {
+                assert_eq!((g.similarity, g.tiles.len()), (full.similarity, 3), "{budget}");
+            } else {
+                partial += u32::from(!g.tiles.is_empty());
+            }
+        }
+        assert!(partial > 0 && gst_within(&a, &b, 8, 0).similarity.is_none());
+    }
+
+    #[test]
     fn winnow_guarantee() {
         // any shared run of >= w+k-1 tokens yields at least one shared fingerprint
         let a: Vec<&str> = "x1 x2 q r s t u v w y x3".split(' ').collect();
         let b: Vec<&str> = "z1 z2 z3 q r s t u v w y z4 z5".split(' ').collect();
         assert!(winnow(&a, 5, 4).intersection(&winnow(&b, 5, 4)).count() >= 1);
+    }
+
+    #[test]
+    fn gst_stays_fast_on_repetitive_code() {
+        let (similarity, tiles) = crate::util::within(60, || {
+            let src = "x = 1 ; ".repeat(4000);
+            let a: Vec<&str> = src.split_whitespace().collect();
+            let (similarity, tiles) = gst(&a, &a, GST_MIN);
+            (similarity, tiles)
+        });
+        assert_eq!((similarity, tiles), (1.0, vec![(0, 0, 16_000)]));
+    }
+
+    /// Places that are already matched cost next to nothing to pass over, however often they occur.
+    #[test]
+    fn gst_does_not_charge_for_places_that_are_already_matched() {
+        // one unit of 10 tokens, 100 times: each of the ~1000 starts has ~100 places in the other, and
+        // the first tile matches all of them. The budget covers one pass over those places, not three
+        let unit: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
+        let a: Vec<&str> = std::iter::repeat_n(&unit, 100).flatten().map(String::as_str).collect();
+        let g = gst_within(&a, &a, 8, 150_000);
+        assert_eq!((g.similarity, g.tiles), (Some(1.0), vec![(0, 0, 1000)]));
+    }
+
+    /// The straightforward Greedy String Tiling that `gst` has to agree with.
+    fn gst_naive(a: &[&str], b: &[&str], min_len: usize) -> (f64, Vec<(usize, usize, usize)>) {
+        if a.len() < min_len || b.len() < min_len {
+            return (0.0, vec![]);
+        }
+        let (mut ma, mut mb) = (vec![false; a.len()], vec![false; b.len()]);
+        let mut tiles = Vec::new();
+        loop {
+            let mut best = min_len;
+            let mut matches = Vec::new();
+            for i in 0..a.len() {
+                for j in 0..b.len() {
+                    let mut k = 0;
+                    while i + k < a.len() && j + k < b.len() && a[i + k] == b[j + k] && !ma[i + k] && !mb[j + k] {
+                        k += 1;
+                    }
+                    if k > best {
+                        best = k;
+                        matches.clear();
+                    }
+                    if k == best {
+                        matches.push((i, j, k));
+                    }
+                }
+            }
+            if matches.is_empty() {
+                break;
+            }
+            for (i, j, k) in matches {
+                if ma[i..i + k].iter().chain(&mb[j..j + k]).any(|x| *x) {
+                    continue;
+                }
+                ma[i..i + k].fill(true);
+                mb[j..j + k].fill(true);
+                tiles.push((i, j, k));
+            }
+        }
+        let covered: usize = tiles.iter().map(|t| t.2).sum();
+        tiles.sort_by_key(|x| std::cmp::Reverse(x.2));
+        (2.0 * covered as f64 / (a.len() + b.len()) as f64, tiles)
+    }
+
+    #[test]
+    fn gst_agrees_with_the_naive_algorithm() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const WORDS: &[&str] = &["a", "b", "c", "d", "e", "f"];
+        for round in 0..3000 {
+            // few words and copied blocks: many matches that overlap and tie
+            let alphabet = 1 + next(WORDS.len());
+            let min_len = 2 + next(5);
+            let mut a: Vec<&str> = (0..next(60)).map(|_| WORDS[next(alphabet)]).collect();
+            let mut b: Vec<&str> = (0..next(60)).map(|_| WORDS[next(alphabet)]).collect();
+            for _ in 0..next(5) {
+                if a.is_empty() {
+                    break;
+                }
+                let from = next(a.len());
+                let block: Vec<&str> = a[from..from + 1 + next(a.len() - from)].to_vec();
+                let into = if next(2) == 0 { &mut a } else { &mut b };
+                let at = next(into.len() + 1);
+                into.splice(at..at, block);
+                into.truncate(200);
+            }
+            assert_eq!(gst(&a, &b, min_len), gst_naive(&a, &b, min_len), "round {round}: {a:?} {b:?} {min_len}");
+        }
     }
 }

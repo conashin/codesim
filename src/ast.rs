@@ -7,6 +7,7 @@ use crate::lang::Lang;
 use crate::util::fnv;
 use clang_sys::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_uint};
@@ -44,6 +45,9 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
     pub errors: Vec<String>,
+    /// libclang may have left out or misread code of the submission
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 /// Load libclang for the current thread. All AST work must happen on the thread that called this.
@@ -91,6 +95,25 @@ struct Ctx<'a> {
     file_cache: HashMap<String, Option<String>>,
     tu: CXTranslationUnit,
     lhs_tokens: HashMap<usize, usize>,
+    tokens: Tokens,
+}
+
+/// What `clang_tokenize` may still read for single ranges, and the files already lexed whole.
+struct Tokens {
+    budget: u64,
+    /// by `CXFile`
+    lexed: HashMap<usize, Lexed>,
+}
+
+/// Source `clang_tokenize` reads for one translation unit before operators are looked up in one
+/// lexing of each file instead: far above what a real program needs.
+const TOKEN_BUDGET: u64 = 64 << 20;
+
+/// The tokens of one file in order, with the offset each starts at.
+#[derive(Default)]
+struct Lexed {
+    starts: Vec<c_uint>,
+    spellings: Vec<String>,
 }
 
 const UNARY_PREFIX: &[&str] = &["*", "&", "++", "--", "-", "!", "~", "+"];
@@ -110,15 +133,62 @@ unsafe fn usrs(mut cursor: CXCursor) -> Vec<String> {
 }
 
 // SAFETY contract: `tu` must be a live translation unit and `range` must belong to it.
-unsafe fn tokens(tu: CXTranslationUnit, range: CXSourceRange) -> Vec<String> {
+/// The tokens of `range`, and how much source `clang_tokenize` went through to find them.
+unsafe fn lex(tu: CXTranslationUnit, range: CXSourceRange) -> (Lexed, u64) {
     let mut toks: *mut CXToken = ptr::null_mut();
     let mut n: c_uint = 0;
     clang_tokenize(tu, range, &mut toks, &mut n);
-    let out = (0..n as usize).map(|i| cx(clang_getTokenSpelling(tu, *toks.add(i)))).collect();
+    let mut out = Lexed::default();
+    for i in 0..n as usize {
+        let mut start = 0;
+        let at = clang_getTokenLocation(tu, *toks.add(i));
+        clang_getSpellingLocation(at, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut start);
+        out.starts.push(start);
+        out.spellings.push(cx(clang_getTokenSpelling(tu, *toks.add(i))));
+    }
     if !toks.is_null() {
         clang_disposeTokens(tu, toks, n);
     }
-    out
+    let read = match (out.starts.first(), out.starts.last()) {
+        (Some(&first), Some(&last)) => u64::from(last.saturating_sub(first)) + 1,
+        _ => 1,
+    };
+    (out, read)
+}
+
+// SAFETY contract: as for `lex`.
+/// The tokens of `range`, as `clang_tokenize` gives them. That reads everything in the range, so asking
+/// for every operator of a long expression costs its length times their number. Once the budget is
+/// spent each file is lexed once and the range is looked up in it, which differs only where macros
+/// are involved.
+unsafe fn tokens(tu: CXTranslationUnit, from: &mut Tokens, range: CXSourceRange) -> Cow<'_, [String]> {
+    if from.budget > 0 {
+        let (found, read) = lex(tu, range);
+        from.budget = from.budget.saturating_sub(read);
+        return Cow::Owned(found.spellings);
+    }
+    let spelled = |at| {
+        let mut file: CXFile = ptr::null_mut();
+        let mut offset = 0;
+        clang_getSpellingLocation(at, &mut file, ptr::null_mut(), ptr::null_mut(), &mut offset);
+        (file, offset)
+    };
+    let (file, begin) = spelled(clang_getRangeStart(range));
+    let (end_file, end) = spelled(clang_getRangeEnd(range));
+    if file.is_null() || file != end_file || end <= begin {
+        return Cow::Borrowed(&[]);
+    }
+    let all = from.lexed.entry(file as usize).or_insert_with(|| {
+        let mut size = 0;
+        if clang_getFileContents(tu, file, &mut size).is_null() {
+            return Lexed::default();
+        }
+        let last = clang_getLocationForOffset(tu, file, size as c_uint);
+        lex(tu, clang_getRange(clang_getLocationForOffset(tu, file, 0), last)).0
+    });
+    let first = all.starts.partition_point(|&s| s < begin);
+    let last = all.starts.partition_point(|&s| s < end);
+    Cow::Borrowed(&all.spellings[first..last])
 }
 
 extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> CXChildVisitResult {
@@ -181,7 +251,8 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
                 if ctx.tree.nodes[p].children.is_empty()
                     && matches!(ctx.tree.nodes[p].kind.as_str(), "BinaryOperator" | "CompoundAssignOperator")
                 {
-                    ctx.lhs_tokens.insert(p, tokens(ctx.tu, clang_getCursorExtent(cursor)).len());
+                    let lhs = tokens(ctx.tu, &mut ctx.tokens, clang_getCursorExtent(cursor)).len();
+                    ctx.lhs_tokens.insert(p, lhs);
                 }
                 ctx.tree.nodes[p].children.push(idx);
             }
@@ -194,7 +265,7 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
         ctx.tree.name_dependent_call(idx);
 
         if is_binop || is_unop {
-            let toks = tokens(ctx.tu, clang_getCursorExtent(cursor));
+            let toks = tokens(ctx.tu, &mut ctx.tokens, clang_getCursorExtent(cursor));
             let op = if is_unop {
                 match (toks.first(), toks.last()) {
                     (Some(f), _) if UNARY_PREFIX.contains(&f.as_str()) => f.clone(),
@@ -207,6 +278,27 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
             ctx.tree.nodes[idx].op = op;
         }
         CXChildVisit_Continue
+    }
+}
+
+/// Error messages kept (clang's own limit is lifted so that the parse goes on).
+const MAX_ERRORS: usize = 20;
+
+/// libclang is stricter than GCC by default. These lift its lower limits and turn errors for code that
+/// GCC only warns about back into warnings.
+fn lenient_args(lang: Lang) -> &'static [&'static str] {
+    if lang == Lang::C {
+        &[
+            "-fbracket-depth=2048",
+            "-ferror-limit=0",
+            "-Wno-error=implicit-function-declaration",
+            "-Wno-error=implicit-int",
+            "-Wno-error=int-conversion",
+            "-Wno-error=incompatible-function-pointer-types",
+            "-Wno-error=return-type",
+        ]
+    } else {
+        &["-fbracket-depth=2048", "-ferror-limit=0", "-Wno-c++11-narrowing"]
     }
 }
 
@@ -223,19 +315,21 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
     } else {
         vec!["-x".into(), "c++".into(), "-std=c++11".into()]
     };
+    args.extend(lenient_args(lang).iter().map(|a| a.to_string()));
     args.extend(sys_inc.iter().map(|d| format!("-isystem{d}")));
     // SAFETY: plain libclang C API usage; every index / translation unit created here is disposed
     // before returning, and all pointers passed in outlive the calls that use them.
     unsafe {
         let index = clang_createIndex(0, 0);
+        // No `-I`: the g++ build has none, and `<...>` would find the submission's files before the
+        // system's. `"..."` is looked up next to the including file either way.
+        let cargs: Vec<CString> = args.iter().filter_map(|s| CString::new(s.as_str()).ok()).collect();
+        let cptrs: Vec<*const c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
         for src in sources {
-            let mut a = args.clone();
-            if let Some(dir) = src.parent() {
-                a.push(format!("-I{}", dir.display()));
-            }
-            let cargs: Vec<CString> = a.iter().filter_map(|s| CString::new(s.as_str()).ok()).collect();
-            let cptrs: Vec<*const c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
-            let Ok(cpath) = CString::new(src.to_string_lossy().as_bytes()) else { continue };
+            let Ok(cpath) = CString::new(src.to_string_lossy().as_bytes()) else {
+                tree.incomplete = true;
+                continue;
+            };
             let tu = clang_parseTranslationUnit(
                 index,
                 cpath.as_ptr(),
@@ -247,6 +341,7 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
             );
             if tu.is_null() {
                 tree.errors.push(format!("無法解析 {}", src.display()));
+                tree.incomplete = true;
                 continue;
             }
             // A message about any other file could quote content that the submission pulled in with
@@ -254,16 +349,23 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
             let mut outside = 0usize;
             for i in 0..clang_getNumDiagnostics(tu) {
                 let d = clang_getDiagnostic(tu, i);
-                if clang_getDiagnosticSeverity(d) >= CXDiagnostic_Error {
+                let severity = clang_getDiagnosticSeverity(d);
+                if severity >= CXDiagnostic_Error {
                     let mut file: CXFile = ptr::null_mut();
                     let loc = clang_getDiagnosticLocation(d);
                     clang_getExpansionLocation(loc, &mut file, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
                     let foreign = !file.is_null()
                         && !std::fs::canonicalize(cx(clang_getFileName(file)))
                             .is_ok_and(|c| own.contains(c.to_string_lossy().as_ref()));
+                    // Errors confined to system headers leave the submission's code whole (clang
+                    // rejects parts of GCC's intrinsics headers); a fatal one ends the parse.
+                    // `int a[n] = {0};` is an error to clang only, which keeps the initialiser in the
+                    // tree all the same.
+                    let whole = cx(clang_getDiagnosticSpelling(d)) == "variable-sized object may not be initialized";
+                    tree.incomplete |= (!foreign && !whole) || severity >= CXDiagnostic_Fatal;
                     if foreign {
                         outside += 1;
-                    } else {
+                    } else if tree.errors.len() < MAX_ERRORS {
                         tree.errors.push(cx(clang_formatDiagnostic(d, clang_defaultDiagnosticDisplayOptions())));
                     }
                 }
@@ -279,6 +381,7 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
                 file_cache: HashMap::new(),
                 tu,
                 lhs_tokens: HashMap::new(),
+                tokens: Tokens { budget: TOKEN_BUDGET, lexed: HashMap::new() },
             };
             clang_visitChildren(clang_getTranslationUnitCursor(tu), visit, &mut ctx as *mut Ctx as CXClientData);
             clang_disposeTranslationUnit(tu);

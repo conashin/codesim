@@ -141,6 +141,9 @@ impl Source {
         let mut id = first_id;
         // per open group: how many branches were live, and where the current dead one began
         let mut groups: Vec<(usize, Option<usize>)> = Vec::new();
+        // open groups that are in a dead branch: what is inside one is blanked along with it, not
+        // again at every level of nesting
+        let mut dead = 0usize;
         for (i, d) in self.directives.iter().enumerate().filter(|(_, d)| Self::conditional(d)) {
             if guard.is_some_and(|end| i == 0 || i == end) {
                 id += usize::from(i == 0);
@@ -151,10 +154,15 @@ impl Source {
             } else {
                 let group = groups.last_mut().ok_or(Failure::Unfaithful("條件編譯指示詞不成對"))?;
                 if let Some(from) = group.1.take() {
-                    blank(&mut out, from, d.start);
+                    dead -= 1;
+                    if dead == 0 {
+                        blank(&mut out, from, d.start);
+                    }
                 }
             }
-            blank(&mut out, d.start, d.end);
+            if dead == 0 {
+                blank(&mut out, d.start, d.end);
+            }
             if d.name == "endif" {
                 if groups.pop().is_some_and(|g| g.0 > 1) {
                     return Err(Failure::Unfaithful("同一條件編譯區塊有多個分支生效（標頭被重複引入）"));
@@ -166,6 +174,7 @@ impl Source {
                     group.0 += 1;
                 } else {
                     group.1 = Some(d.end);
+                    dead += 1;
                 }
             }
             id += 1;
@@ -526,6 +535,16 @@ mod tests {
         assert!(source(text, true).guard_end().is_none());
         assert!(source(&format!("{text}int y;\n"), false).guard_end().is_none());
         assert_eq!(words(&resolve(&source(text, false), &[], &mut Vec::new()).unwrap().text), ["// c"]);
+    }
+
+    /// Dead blocks inside dead blocks: each level must not be blanked again by the levels around it.
+    #[test]
+    fn deeply_nested_dead_blocks_are_blanked_once() {
+        let depth = 200_000;
+        let text = format!("a\n{}x\n{}b\n", "#if 0\n".repeat(depth), "#else\ny\n#endif\n".repeat(depth));
+        let out = crate::util::within(60, move || resolve(&source(&text, true), &[], &mut Vec::new()).unwrap().text);
+        assert_eq!(words(&out), ["a", "b"]);
+        assert_eq!(newlines(&out), depth * 4 + 3);
     }
 
     #[test]

@@ -18,10 +18,12 @@ use crate::util::truncate;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub const DEFAULT_RULES: &str = include_str!("../rules.default.json");
+/// Hits kept for each rule; `count` stays exact.
+const MAX_HITS: usize = 1000;
 
 fn d_forbid() -> String {
     "forbid".into()
@@ -179,19 +181,37 @@ fn check_kind(r: &Rule) -> Result<()> {
     anyhow::bail!("規則 {}: 未知的 kind {}{hint}", r.id, r.kind)
 }
 
-fn judge(sub: &str, rule: &Rule, hits: Vec<Hit>, mut note: String) -> RuleResult {
-    let bad = if rule.action == "forbid" { !hits.is_empty() } else { hits.len() < rule.min };
+/// The hits of one rule: the first `MAX_HITS` with their text, and how many there are in all. A
+/// submission chooses how many there are.
+#[derive(Default)]
+struct Hits {
+    kept: Vec<Hit>,
+    count: usize,
+}
+
+impl Hits {
+    fn add(&mut self, hit: impl FnOnce() -> Hit) {
+        self.count += 1;
+        if self.kept.len() < MAX_HITS {
+            self.kept.push(hit());
+        }
+    }
+}
+
+fn judge(sub: &str, rule: &Rule, hits: Hits, mut note: String) -> RuleResult {
+    let Hits { kept: hits, count } = hits;
+    let bad = if rule.action == "forbid" { count > 0 } else { count < rule.min };
     if bad && rule.action == "require" {
         if !note.is_empty() {
             note.push('；');
         }
-        note.push_str(&format!("需要至少 {} 處，只找到 {} 處", rule.min, hits.len()));
+        note.push_str(&format!("需要至少 {} 處，只找到 {count} 處", rule.min));
     }
     RuleResult {
         sub: sub.into(),
         rule_id: rule.id.clone(),
         status: if bad { "違規" } else { "通過" }.into(),
-        count: hits.len(),
+        count,
         hits,
         note,
     }
@@ -208,17 +228,22 @@ fn skip(sub: &str, rule: &Rule, status: &str, note: &str) -> RuleResult {
     }
 }
 
-fn line_text(src_of: &dyn Fn(&str) -> Option<String>, file: &str, line: u32) -> String {
-    src_of(file)
-        .and_then(|s| s.lines().nth(line.saturating_sub(1) as usize).map(|l| truncate(l.trim(), 160)))
-        .unwrap_or_default()
+/// Source files by line, each read once.
+#[derive(Default)]
+struct Sources(HashMap<String, Vec<String>>);
+
+impl Sources {
+    fn line_text(&mut self, file: &str, line: u32) -> String {
+        let lines = self.0.entry(file.to_string()).or_insert_with(|| {
+            std::fs::read_to_string(file).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+        });
+        lines.get(line.saturating_sub(1) as usize).map(|l| truncate(l.trim(), 160)).unwrap_or_default()
+    }
 }
 
-fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
-    let cache = std::cell::RefCell::new(std::collections::HashMap::<String, Option<String>>::new());
-    let src_of =
-        |f: &str| cache.borrow_mut().entry(f.to_string()).or_insert_with(|| std::fs::read_to_string(f).ok()).clone();
-    let mut hits = Vec::new();
+fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Hits> {
+    let mut sources = Sources::default();
+    let mut hits = Hits::default();
     let want = norm_kind(&rule.kind);
     let sp_re = rule.spelling_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
     let named = |name: &str| {
@@ -235,7 +260,7 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
                 .find(|&&c| tree.nodes[c].kind == "CallExpr" && !usr.is_empty() && &tree.nodes[c].ref_usr == usr)
             {
                 let n = &tree.nodes[c];
-                hits.push(Hit {
+                hits.add(|| Hit {
                     loc: format!("{}:{}", n.line, n.col),
                     text: format!("{}() 呼叫自己", tree.nodes[f].spelling),
                 });
@@ -261,7 +286,7 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
             continue;
         }
         if seen.insert((n.file.clone(), n.line, n.col)) {
-            hits.push(Hit { loc: format!("{}:{}", n.line, n.col), text: line_text(&src_of, &n.file, n.line) });
+            hits.add(|| Hit { loc: format!("{}:{}", n.line, n.col), text: sources.line_text(&n.file, n.line) });
         }
     }
     Ok(hits)
@@ -302,9 +327,15 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
                         note.push_str(why);
                     }
                     let mut result = judge(inp.sub, rule, ast_hits(rule, tree)?, note);
-                    // only a forbidden construct that was actually seen still stands
-                    if inp.ast_unverified.is_some() && !(result.status == "違規" && rule.action == "forbid") {
-                        result.status = "無法分析".into();
+                    // such a tree never clears a rule, and never lifts a violation either: a forbidden
+                    // construct was seen, and a required one that was not seen stays missing, or one
+                    // line that libclang cannot read would lift it. The teacher is asked to look
+                    if inp.ast_unverified.is_some() {
+                        if result.status != "違規" {
+                            result.status = "無法分析".into();
+                        } else if rule.action == "require" {
+                            result.note.push_str("；沒讀到的部分可能含有要求的寫法，請人工確認");
+                        }
                     }
                     out.push(result);
                 }
@@ -312,14 +343,17 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
             "regex" => {
                 // load_rules guarantees a pattern
                 let pat = re(&format!("(?m){}", rule.pattern.as_deref().unwrap_or_default()), &rule.id)?;
-                let mut hits = Vec::new();
+                let mut hits = Hits::default();
                 for p in inp.files {
                     let src = String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned();
                     let text = if rule.on == "raw" { src.clone() } else { clean_source(&src, inp.lang).0 };
                     let raw: Vec<&str> = src.lines().collect();
+                    // matches come in order, so lines are counted once, from the previous one on
+                    let (mut ln, mut counted) = (1, 0);
                     for m in pat.find_iter(&text) {
-                        let ln = text[..m.start()].matches('\n').count() + 1;
-                        hits.push(Hit {
+                        ln += text[counted..m.start()].matches('\n').count();
+                        counted = m.start();
+                        hits.add(|| Hit {
                             loc: ln.to_string(),
                             text: truncate(raw.get(ln - 1).map_or(m.as_str(), |l| l.trim()), 160),
                         });
@@ -331,14 +365,13 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
                 None => out.push(skip(inp.sub, rule, "無法分析", "未執行 lint")),
                 Some(diags) => {
                     let pat = re(rule.pattern.as_deref().unwrap_or("$^"), &rule.id)?;
-                    let hits = diags
-                        .iter()
-                        .filter(|d| pat.is_match(&d.check))
-                        .map(|d| Hit {
+                    let mut hits = Hits::default();
+                    for d in diags.iter().filter(|d| pat.is_match(&d.check)) {
+                        hits.add(|| Hit {
                             loc: format!("{}:{}", d.line, d.col),
                             text: format!("[{}] {}", d.check, truncate(&d.message, 130)),
-                        })
-                        .collect();
+                        });
+                    }
                     out.push(judge(inp.sub, rule, hits, String::new()));
                 }
             },
@@ -358,7 +391,7 @@ pub fn check_syscalls(sub: &str, traces: Option<&[(String, Vec<Event>)]>, rules:
         };
         let tre = rule.token_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
         let are = rule.args_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
-        let mut hits = Vec::new();
+        let mut hits = Hits::default();
         for (test, events) in traces {
             for ev in events {
                 if tre.as_ref().is_some_and(|r| !r.is_match(&abstract_event(ev)))
@@ -366,7 +399,7 @@ pub fn check_syscalls(sub: &str, traces: Option<&[(String, Vec<Event>)]>, rules:
                 {
                     continue;
                 }
-                hits.push(Hit {
+                hits.add(|| Hit {
                     loc: format!("測資 {test}"),
                     text: format!("{}({}", ev.name, truncate(&ev.args, 120)),
                 });
@@ -577,5 +610,59 @@ int main() { return fact(3) + walk(2); }";
     fn regex_needs_pattern() {
         assert!(err(one(r#""type":"regex""#)).contains("缺少 pattern"));
         one(r#""type":"regex","pattern":"goto""#).unwrap();
+    }
+
+    /// Check one rule on a file of `lines`, with an `ArraySubscriptExpr` on each line of the tree.
+    fn many_hits(rule: &str, name: &str, line: &str, lines: usize) -> RuleResult {
+        // not under /tmp: see tests/sandbox.rs
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}-{}.cpp", std::process::id()));
+        std::fs::write(&file, format!("{line}\n").repeat(lines)).unwrap();
+        let tree = Tree {
+            nodes: (1..=lines)
+                .map(|n| crate::ast::Node {
+                    kind: "ArraySubscriptExpr".into(),
+                    file: file.display().to_string(),
+                    line: n as u32,
+                    col: 1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let rules = one(rule).unwrap().0;
+        let files = [file.clone()];
+        let result = crate::util::within(60, move || {
+            let input = StaticInput {
+                sub: "t",
+                lang: Lang::Cpp,
+                files: &files,
+                tree: Some(&tree),
+                ast_unavailable: "",
+                ast_unverified: None,
+                diags: None,
+            };
+            check_static(&input, &rules).unwrap().remove(0)
+        });
+        std::fs::remove_file(&file).unwrap();
+        result
+    }
+
+    #[test]
+    fn many_ast_hits_stay_fast_and_counted() {
+        let r = many_hits(r#""type":"ast","kind":"ArraySubscriptExpr""#, "ast-hits", "p[1];", 200_000);
+        assert_eq!((r.status.as_str(), r.count, r.hits.len()), ("違規", 200_000, MAX_HITS));
+        assert_eq!((r.hits[999].loc.as_str(), r.hits[999].text.as_str()), ("1000:1", "p[1];"));
+    }
+
+    #[test]
+    fn many_regex_hits_stay_fast_and_counted() {
+        let r = many_hits(r#""type":"regex","pattern":"goto""#, "regex-hits", "  goto l;", 200_000);
+        assert_eq!((r.status.as_str(), r.count, r.hits.len()), ("違規", 200_000, MAX_HITS));
+        assert_eq!((r.hits[999].loc.as_str(), r.hits[999].text.as_str()), ("1000", "goto l;"));
+        // `require` counts every hit, not only the ones kept
+        let rule = r#""type":"regex","pattern":"goto","action":"require","min":1500"#;
+        assert_eq!(many_hits(rule, "regex-min", "goto l;", 2000).status, "通過");
     }
 }

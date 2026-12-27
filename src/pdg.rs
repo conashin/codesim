@@ -10,14 +10,23 @@
 //! edges untouched. This is an approximation of GPLAG (Liu et al., KDD 2006): no alias analysis,
 //! no reaching definitions, no sub-graph isomorphism.
 use crate::ast::Tree;
+use crate::util::fnv;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct PdgFeatures {
-    pub edges: HashMap<String, f64>,
+    /// by `edge`: the labels themselves would be kept once per edge, for every submission
+    pub edges: HashMap<u64, f64>,
     pub n_nodes: usize,
     pub n_data: usize,
     pub n_ctrl: usize,
+    /// the data edges could not be counted within the budgets; the figures here are incomplete
+    pub over_budget: bool,
+}
+
+/// Key of a node (`["N", label]`) or of an edge (`[from, kind, to]`).
+fn edge(parts: &[&str]) -> u64 {
+    fnv(parts)
 }
 
 #[derive(Default)]
@@ -37,7 +46,7 @@ enum Mode {
 
 struct Builder<'a> {
     t: &'a Tree,
-    user: HashSet<&'a str>,
+    user: &'a HashSet<&'a str>,
     nodes: Vec<PNode>,
 }
 
@@ -226,10 +235,90 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Label pairs looked at while counting data edges, and distinct pairs kept, over one submission.
+/// Both grow with the square of the input only when labels or sets of variables are all different.
+const WORK_BUDGET: u64 = 50_000_000;
+const PAIR_BUDGET: usize = 2_000_000;
+
+/// The statements of one function that define the same set of variables: label -> how many.
+type Definers = HashMap<u32, u64>;
+
+fn sorted(set: &HashSet<String>) -> Vec<&str> {
+    let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Add the data edges of one function to `pairs`: (label of the definition, label of the use) ->
+/// number of statement pairs. Statements alike in what they define, or in what they use and how they
+/// are labelled, are counted together, so the cost does not grow with the number of pairs.
+/// Returns false when a budget ran out.
+fn data_edges(nodes: &[PNode], label: &[u32], pairs: &mut HashMap<(u32, u32), u64>, work: &mut u64) -> bool {
+    let mut group_of: HashMap<Vec<&str>, usize> = HashMap::new();
+    let mut groups: Vec<Definers> = Vec::new();
+    // variable -> the groups whose statements define it
+    let mut defined_by: HashMap<&str, Vec<usize>> = HashMap::new();
+    // (variables used, label) -> (statements, how many of them define one of those variables)
+    let mut users: HashMap<(Vec<&str>, u32), (u64, u64)> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if !n.defs.is_empty() {
+            let g = *group_of.entry(sorted(&n.defs)).or_insert_with_key(|vars| {
+                for &v in vars {
+                    defined_by.entry(v).or_default().push(groups.len());
+                }
+                groups.push(Definers::new());
+                groups.len() - 1
+            });
+            *groups[g].entry(label[i]).or_insert(0) += 1;
+        }
+        if !n.uses.is_empty() {
+            let class = users.entry((sorted(&n.uses), label[i])).or_default();
+            class.0 += 1;
+            class.1 += u64::from(!n.uses.is_disjoint(&n.defs));
+        }
+    }
+    for ((uses, to), (count, own)) in users {
+        let mut sources: Vec<usize> = Vec::new();
+        for v in &uses {
+            let defining = defined_by.get(v).map_or(&[][..], Vec::as_slice);
+            *work += defining.len() as u64;
+            if *work > WORK_BUDGET {
+                return false;
+            }
+            sources.extend(defining);
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        for g in sources {
+            *work += groups[g].len() as u64;
+            if *work > WORK_BUDGET {
+                return false;
+            }
+            for (&from, &defs) in &groups[g] {
+                *pairs.entry((from, to)).or_insert(0) += defs * count;
+            }
+            if pairs.len() > PAIR_BUDGET {
+                return false;
+            }
+        }
+        // a statement is not its own source; those that define what they use are in one of the groups
+        if own > 0 {
+            if let Some(n) = pairs.get_mut(&(to, to)) {
+                *n -= own;
+            }
+        }
+    }
+    true
+}
+
 pub fn features(tree: &Tree) -> PdgFeatures {
     let mut out = PdgFeatures::default();
+    let user = tree.user_func_usrs();
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut pairs: HashMap<(u32, u32), u64> = HashMap::new();
+    let mut work = 0;
     for func in tree.functions() {
-        let mut b = Builder { t: tree, user: tree.user_func_usrs(), nodes: Vec::new() };
+        let mut b = Builder { t: tree, user: &user, nodes: Vec::new() };
         for &c in &tree.nodes[func].children {
             if tree.nodes[c].kind == "CompoundStmt" {
                 b.walk(c, None);
@@ -237,28 +326,33 @@ pub fn features(tree: &Tree) -> PdgFeatures {
         }
         let nodes = b.nodes;
         out.n_nodes += nodes.len();
-        let mut defs_of: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, n) in nodes.iter().enumerate() {
-            for v in &n.defs {
-                defs_of.entry(v.as_str()).or_default().push(i);
-            }
-        }
-        for (i, n) in nodes.iter().enumerate() {
-            *out.edges.entry(format!("N|{}", n.label)).or_insert(0.0) += 1.0;
+        for n in &nodes {
+            *out.edges.entry(edge(&["N", &n.label])).or_insert(0.0) += 1.0;
             if let Some(c) = n.ctrl {
-                *out.edges.entry(format!("{}|c|{}", nodes[c].label, n.label)).or_insert(0.0) += 1.0;
+                *out.edges.entry(edge(&[&nodes[c].label, "c", &n.label])).or_insert(0.0) += 1.0;
                 out.n_ctrl += 1;
             }
-            let srcs: BTreeSet<usize> = n
-                .uses
-                .iter()
-                .flat_map(|v| defs_of.get(v.as_str()).into_iter().flatten().copied())
-                .filter(|&d| d != i)
-                .collect();
-            for d in srcs {
-                *out.edges.entry(format!("{}|d|{}", nodes[d].label, n.label)).or_insert(0.0) += 1.0;
-                out.n_data += 1;
-            }
+        }
+        let label: Vec<u32> = nodes
+            .iter()
+            .map(|n| {
+                let next = ids.len() as u32;
+                *ids.entry(n.label.clone()).or_insert(next)
+            })
+            .collect();
+        if !data_edges(&nodes, &label, &mut pairs, &mut work) {
+            out.over_budget = true;
+            return out;
+        }
+    }
+    let mut names = vec![""; ids.len()];
+    for (name, &i) in &ids {
+        names[i as usize] = name;
+    }
+    for ((from, to), n) in pairs {
+        if n > 0 {
+            *out.edges.entry(edge(&[names[from as usize], "d", names[to as usize]])).or_insert(0.0) += n as f64;
+            out.n_data += n as usize;
         }
     }
     out
@@ -314,5 +408,164 @@ mod tests {
         assert!(dependent.n_data >= 2, "{}", dependent.n_data);
         assert_eq!(independent.n_data, 0);
         assert_eq!((dependent.n_ctrl, independent.n_ctrl), (1, 0));
+    }
+
+    use crate::ast::Node;
+
+    /// A tree built by hand, so that these tests need no libclang.
+    #[derive(Default)]
+    struct Hand(Tree);
+
+    impl Hand {
+        fn node(&mut self, parent: Option<usize>, kind: &str, fill: impl FnOnce(&mut Node)) -> usize {
+            let mut n = Node { kind: kind.into(), ..Default::default() };
+            fill(&mut n);
+            let i = self.0.nodes.len();
+            self.0.nodes.push(n);
+            match parent {
+                Some(p) => self.0.nodes[p].children.push(i),
+                None => self.0.roots.push(i),
+            }
+            i
+        }
+
+        /// the body of a new function
+        fn function(&mut self, name: &str) -> usize {
+            let f = self.node(None, "FunctionDecl", |n| {
+                n.is_def = true;
+                n.usr = name.into();
+            });
+            self.node(Some(f), "CompoundStmt", |_| {})
+        }
+
+        fn var(&mut self, parent: usize, name: &str) {
+            self.node(Some(parent), "DeclRefExpr", |n| {
+                n.ref_kind = "VarDecl".into();
+                n.ref_usr = name.into();
+            });
+        }
+
+        /// `target op source;`
+        fn assign(&mut self, parent: usize, op: &str, target: &str, source: &str) -> usize {
+            let kind = if op == "=" { "BinaryOperator" } else { "CompoundAssignOperator" };
+            let s = self.node(Some(parent), kind, |n| n.op = op.into());
+            self.var(s, target);
+            self.var(s, source);
+            s
+        }
+    }
+
+    #[test]
+    fn many_statements_on_one_variable_stay_fast() {
+        const N: usize = 40_000;
+        let f = crate::util::within(60, || {
+            let mut h = Hand::default();
+            let body = h.function("f");
+            for _ in 0..N {
+                h.assign(body, "+=", "x", "one");
+            }
+            features(&h.0)
+        });
+        assert_eq!((f.n_nodes, f.n_data), (N, N * (N - 1)));
+        assert_eq!(f.edges[&edge(&["assign[A]", "d", "assign[A]"])], (N * (N - 1)) as f64);
+    }
+
+    #[test]
+    fn many_functions_stay_fast() {
+        const N: usize = 30_000;
+        let f = crate::util::within(60, || {
+            let mut h = Hand::default();
+            for k in 0..N {
+                let body = h.function(&format!("f{k}"));
+                h.assign(body, "=", "x", "y");
+            }
+            features(&h.0)
+        });
+        assert_eq!((f.n_nodes, f.n_data), (N, 0));
+        assert_eq!(f.edges[&edge(&["N", "assign"])], N as f64);
+    }
+
+    /// The edges counted one pair of statements at a time, which `features` has to agree with.
+    fn features_naive(tree: &Tree) -> PdgFeatures {
+        let mut out = PdgFeatures::default();
+        for func in tree.functions() {
+            let user = tree.user_func_usrs();
+            let mut b = Builder { t: tree, user: &user, nodes: Vec::new() };
+            for &c in &tree.nodes[func].children {
+                if tree.nodes[c].kind == "CompoundStmt" {
+                    b.walk(c, None);
+                }
+            }
+            let nodes = b.nodes;
+            out.n_nodes += nodes.len();
+            for (i, n) in nodes.iter().enumerate() {
+                *out.edges.entry(edge(&["N", &n.label])).or_insert(0.0) += 1.0;
+                if let Some(c) = n.ctrl {
+                    *out.edges.entry(edge(&[&nodes[c].label, "c", &n.label])).or_insert(0.0) += 1.0;
+                    out.n_ctrl += 1;
+                }
+                for (d, src) in nodes.iter().enumerate() {
+                    if d != i && n.uses.iter().any(|v| src.defs.contains(v)) {
+                        *out.edges.entry(edge(&[&src.label, "d", &n.label])).or_insert(0.0) += 1.0;
+                        out.n_data += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn over_budget_is_said_rather_than_computed() {
+        // `x += y1 + (y1 = x)`: every statement defines and uses its own set of variables that includes `x`
+        let mut h = Hand::default();
+        let body = h.function("f");
+        for k in 0..20_000 {
+            let y = format!("y{k}");
+            let outer = h.assign(body, "+=", "x", &y);
+            h.assign(outer, "=", &y, "x");
+        }
+        let f = crate::util::within(300, move || features(&h.0));
+        assert!(f.over_budget);
+    }
+
+    #[test]
+    fn edges_agree_with_the_pairwise_count() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const VARS: &[&str] = &["a", "b", "c", "d"];
+        for round in 0..2000 {
+            let mut h = Hand::default();
+            for k in 0..1 + next(3) {
+                let mut blocks = vec![h.function(&format!("f{k}"))];
+                for _ in 0..next(14) {
+                    let parent = blocks[next(blocks.len())];
+                    match next(5) {
+                        0 => {
+                            let p = h.node(Some(parent), "IfStmt", |_| {});
+                            h.var(p, VARS[next(4)]);
+                            blocks.push(h.node(Some(p), "CompoundStmt", |_| {}));
+                        }
+                        // `v = w = x` and `v += w += x` define several variables at once
+                        1 => {
+                            let outer = h.assign(parent, ["=", "+="][next(2)], VARS[next(4)], VARS[next(4)]);
+                            h.assign(outer, ["=", "+="][next(2)], VARS[next(4)], VARS[next(4)]);
+                        }
+                        2 => h.var(parent, VARS[next(4)]),
+                        _ => {
+                            h.assign(parent, ["=", "+=", "*"][next(3)], VARS[next(4)], VARS[next(4)]);
+                        }
+                    }
+                }
+            }
+            let (got, want) = (features(&h.0), features_naive(&h.0));
+            assert_eq!(got.edges, want.edges, "round {round}");
+            assert_eq!((got.n_nodes, got.n_data, got.n_ctrl), (want.n_nodes, want.n_data, want.n_ctrl));
+        }
     }
 }
