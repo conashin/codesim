@@ -1,6 +1,6 @@
 # 使用手冊
 
-本文以 v2.0.2 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
+本文以 v2.1.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
 
 > 提交是**不受信任的程式碼**。建議在專用虛擬機或用完即丟的環境執行。
 
@@ -11,11 +11,11 @@
 **預建執行檔**（需 glibc 2.39 以上，例如 Ubuntu 24.04；aarch64 把檔名中的 `x86_64` 換掉）：
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.0.2/codesim-2.0.2-linux-x86_64.tar.gz
+curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/codesim-2.1.0-linux-x86_64.tar.gz
 ```
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.0.2/SHA256SUMS
+curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/SHA256SUMS
 ```
 
 ```bash
@@ -23,7 +23,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-tar -xzf codesim-2.0.2-linux-x86_64.tar.gz
+tar -xzf codesim-2.1.0-linux-x86_64.tar.gz
 ```
 
 **自行建置**（Rust 1.89 以上），執行檔在 `target/release/codesim`：
@@ -99,7 +99,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
 | `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |
-| `--run-jobs N` | `1` | 2.0.2 之後的版本。同時執行的受測程式數，不超過 `--jobs`；大於 1 時提交之間仍有通道；`--allow-threads`、沒有 `strace` 或隔離不完整時固定為 1 |
+| `--run-jobs N` | `1` | 2.1.0 起。同時執行的受測程式數，不超過 `--jobs`；大於 1 時提交之間仍有通道；`--allow-threads`、沒有 `strace` 或隔離不完整時固定為 1 |
 | `--cpu 秒` | `2` | 整數 1–3600，每次執行的 CPU 上限（以實際用量判定） |
 | `--wall 秒` | `6` | 大於 0、至多 3600，每次執行的實際時間上限 |
 | `--mem MB` | `512` | 1–1048576，每個行程的位址空間 |
