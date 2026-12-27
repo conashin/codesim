@@ -9,6 +9,7 @@
 //!
 //! `action` is `forbid` (any hit is a violation) or `require` (fewer than `min` hits is a violation).
 use crate::ast::Tree;
+use crate::clang_kinds::CURSOR_KINDS;
 use crate::lang::Lang;
 use crate::lint::Diag;
 use crate::static_sim::clean_source;
@@ -17,6 +18,7 @@ use crate::util::truncate;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 pub const DEFAULT_RULES: &str = include_str!("../rules.default.json");
@@ -69,6 +71,9 @@ pub struct Rule {
     pub langs: Vec<String>,
     #[serde(default = "d_true")]
     pub enabled: bool,
+    /// everything else; only `_` comment keys are allowed there
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +81,9 @@ struct RuleFile {
     #[serde(default)]
     rules: Vec<Rule>,
     #[serde(default)]
-    feature_regex: std::collections::BTreeMap<String, String>,
+    feature_regex: BTreeMap<String, String>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,8 +115,16 @@ pub fn load_rules(path: Option<&Path>) -> Result<RuleSet> {
         Some(p) => std::fs::read_to_string(p).with_context(|| format!("讀不到規則檔 {}", p.display()))?,
         None => DEFAULT_RULES.to_string(),
     };
-    let f: RuleFile = serde_json::from_str(&text).context("規則 JSON 格式錯誤")?;
+    parse_rules(&text)
+}
+
+fn parse_rules(text: &str) -> Result<RuleSet> {
+    let f: RuleFile = serde_json::from_str(text).context("規則 JSON 格式錯誤")?;
+    check_unknown("規則檔最外層", &f.unknown)?;
+    let mut ids = HashSet::new();
     for r in &f.rules {
+        check_unknown(&format!("規則 {}", r.id), &r.unknown)?;
+        anyhow::ensure!(ids.insert(r.id.as_str()), "規則 {}: id 重複", r.id);
         for p in [&r.spelling_regex, &r.pattern, &r.token_regex, &r.args_regex].into_iter().flatten() {
             re(p, &r.id)?;
         }
@@ -120,13 +135,48 @@ pub fn load_rules(path: Option<&Path>) -> Result<RuleSet> {
             r.kind_of
         );
         anyhow::ensure!(matches!(r.action.as_str(), "forbid" | "require"), "規則 {}: 未知的 action {}", r.id, r.action);
+        match r.kind_of.as_str() {
+            "ast" => check_kind(r)?,
+            "regex" => anyhow::ensure!(r.pattern.is_some(), "規則 {}: regex 規則缺少 pattern", r.id),
+            _ => {}
+        }
     }
     Ok((f.rules.into_iter().filter(|r| r.enabled).collect(), f.feature_regex.into_iter().collect()))
+}
+
+/// A misspelt field would otherwise be dropped and silently widen or disable the rule.
+fn check_unknown(at: &str, fields: &BTreeMap<String, serde_json::Value>) -> Result<()> {
+    let bad: Vec<&str> = fields.keys().map(String::as_str).filter(|k| !k.starts_with('_')).collect();
+    anyhow::ensure!(bad.is_empty(), "{at}: 未知的欄位 {}（註解欄位請以底線 _ 開頭）", bad.join("、"));
+    Ok(())
 }
 
 /// `ARRAY_SUBSCRIPT_EXPR` (Python-binding style) and `ArraySubscriptExpr` (clang style) both work.
 fn norm_kind(k: &str) -> String {
     k.chars().filter(|c| *c != '_').collect::<String>().to_lowercase()
+}
+
+/// An `ast` rule whose kind matches no cursor would pass (`forbid`) or fail (`require`) everyone.
+fn check_kind(r: &Rule) -> Result<()> {
+    anyhow::ensure!(!r.kind.is_empty(), "規則 {}: ast 規則缺少 kind", r.id);
+    let want = norm_kind(&r.kind);
+    if want == "recursion" || CURSOR_KINDS.iter().any(|k| norm_kind(k) == want) {
+        return Ok(());
+    }
+    // Python-binding names that differ from the clang spelling by more than case and underscores
+    let hint = match want.as_str() {
+        "compoundassignmentoperator" => "CompoundAssignOperator",
+        "constructor" => "CXXConstructor",
+        "destructor" => "CXXDestructor",
+        "conversionfunction" => "CXXConversion",
+        "templatenontypeparameter" => "NonTypeTemplateParameter",
+        "cxxaccessspecdecl" => "CXXAccessSpecifier",
+        "cxxunaryexpr" => "UnaryExpr",
+        "asmstmt" => "GCCAsmStmt",
+        _ => "",
+    };
+    let hint = if hint.is_empty() { String::new() } else { format!("，clang 的名稱是 {hint}") };
+    anyhow::bail!("規則 {}: 未知的 kind {}{hint}", r.id, r.kind)
 }
 
 fn judge(sub: &str, rule: &Rule, hits: Vec<Hit>, mut note: String) -> RuleResult {
@@ -259,7 +309,8 @@ pub fn check_static(inp: &StaticInput, rules: &[Rule]) -> Result<Vec<RuleResult>
                 }
             },
             "regex" => {
-                let pat = re(&format!("(?m){}", rule.pattern.as_deref().unwrap_or("$^")), &rule.id)?;
+                // load_rules guarantees a pattern
+                let pat = re(&format!("(?m){}", rule.pattern.as_deref().unwrap_or_default()), &rule.id)?;
                 let mut hits = Vec::new();
                 for p in inp.files {
                     let src = String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned();
@@ -421,5 +472,63 @@ void use(int *p) {
 }";
         let Some(hits) = r03(src) else { return };
         assert_eq!(hits, [5, 7, 8, 10]);
+    }
+
+    fn one(extra: &str) -> Result<RuleSet> {
+        parse_rules(&format!(r#"{{"rules":[{{"id":"T1","desc":"d",{extra}}}]}}"#))
+    }
+
+    fn err(r: Result<RuleSet>) -> String {
+        format!("{:#}", r.expect_err("應該載入失敗"))
+    }
+
+    #[test]
+    fn default_rules_load() {
+        assert!(!load_rules(None).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn underscore_fields_are_comments() {
+        let text = r#"{"_說明":"x","rules":[{"id":"T1","desc":"d","type":"ast","kind":"GotoStmt","_備註":[1]}]}"#;
+        assert_eq!(parse_rules(text).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn unknown_rule_field() {
+        let e = err(one(r#""type":"ast","kind":"CallExpr","spelling_regx":"^sort$""#));
+        assert!(e.contains("規則 T1: 未知的欄位 spelling_regx"), "{e}");
+        assert!(err(one(r#""type":"ast","kind":"GotoStmt","enable":false"#)).contains("enable"));
+    }
+
+    #[test]
+    fn unknown_top_level_field() {
+        let e = err(parse_rules(r#"{"rule":[]}"#));
+        assert!(e.contains("最外層: 未知的欄位 rule"), "{e}");
+    }
+
+    #[test]
+    fn kind_must_exist() {
+        for k in ["ARRAY_SUBSCRIPT_EXPR", "ArraySubscriptExpr", "CompoundAssignOperator", "CXX_FOR_RANGE_STMT"] {
+            one(&format!(r#""type":"ast","kind":"{k}""#)).unwrap();
+        }
+        one(r#""type":"ast","kind":"RECURSION""#).unwrap();
+        assert!(err(one(r#""type":"ast","kind":"GotoStatement""#)).contains("未知的 kind GotoStatement"));
+        let e = err(one(r#""type":"ast","kind":"COMPOUND_ASSIGNMENT_OPERATOR""#));
+        assert!(e.contains("clang 的名稱是 CompoundAssignOperator"), "{e}");
+        assert!(err(one(r#""type":"ast""#)).contains("缺少 kind"));
+        // disabled rules are checked too, so enabling one later cannot surprise
+        assert!(err(one(r#""type":"ast","kind":"Nope","enabled":false"#)).contains("未知的 kind"));
+    }
+
+    #[test]
+    fn duplicate_id() {
+        let r = r#"{"id":"T1","desc":"d","type":"ast","kind":"GotoStmt"}"#;
+        assert!(err(parse_rules(&format!(r#"{{"rules":[{r},{r}]}}"#))).contains("規則 T1: id 重複"));
+    }
+
+    #[test]
+    fn regex_needs_pattern() {
+        assert!(err(one(r#""type":"regex""#)).contains("缺少 pattern"));
+        one(r#""type":"regex","pattern":"goto""#).unwrap();
     }
 }

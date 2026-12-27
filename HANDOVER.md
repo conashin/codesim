@@ -31,6 +31,7 @@ CLI 可執行（`--json` 摘要與 Excel 報告）。`--static-only` 已以非 r
 | `src/ast.rs`、`src/astworker.rs` | 已實跑（x86_64、LLVM 18），在沙箱子行程解析 | libclang FFI → Rust 樹；AST 路徑與子樹雜湊特徵 |
 | `src/pdg.rs` | 完成，有測試 | 簡化 PDG |
 | `src/rules.rs` | 已實跑 | ast / regex / syscall / lint 四種皆跑過；R01 有片段測試，其餘由 `tests/samples.rs` 涵蓋 |
+| `src/clang_kinds.rs` | 由 libclang 18 匯出 | `rules.rs` 用來檢查 `ast` 規則的 `kind`；不含 C/C++ 解析不會產生的種類（ObjC、OpenMP、前置處理）。libclang 升版出現新種類時需更新 |
 | `src/lint.rs` | 已實跑 | g++ 警告、clang-tidy、cppcheck |
 | `src/engine.rs` | 已實跑 | 流程串接、變異測資、配對計分、判定 |
 | `src/report.rs`、`src/methods.rs` | 完成，有測試 | Excel 輸出；`ci/check_report.py` 以 LibreOffice 重算驗證 |
@@ -78,7 +79,7 @@ codesim <submissions> [--tests DIR] [--rules FILE] [--out report.xlsx] [--json s
 摘要、配對明細、相似度矩陣、規則總覽、規則違規明細、**Lint**（每人每個 check 的次數 + 明細）、沙箱攔截、執行紀錄、Syscall直方圖、API呼叫、靜態特徵（加 AST 節點數、PDG 節點/邊數）、比對區段、設定、方法說明（把 AST、PDG、Lint 改標為已實作）。
 
 ### 規則檔
-`rules.default.json` 沿用 Python 版格式。`kind` 同時接受 `ARRAY_SUBSCRIPT_EXPR` 與 `ArraySubscriptExpr`（`rules.rs` 的 `norm_kind`）。新增 `type: "lint"`，以 `pattern` 比對 check id。
+`rules.default.json` 沿用 Python 版格式。`kind` 同時接受 `ARRAY_SUBSCRIPT_EXPR` 與 `ArraySubscriptExpr`（`rules.rs` 的 `norm_kind`）。新增 `type: "lint"`，以 `pattern` 比對 check id。載入時嚴格檢查（見第 8 節）。
 
 ## 6. Workflow 需求
 
@@ -135,6 +136,8 @@ GitHub runner 注意事項：Ubuntu 24.04 以 AppArmor 限制非特權 user name
 - 提交含 `#line` 或行標記指示詞、原始字串內含行標記樣式、或同一行在多次引入間展開不同時，只有「禁止且已發現」的 AST 違規照常回報，其餘一律「無法分析」。
 - AST 的 `CallExpr` 名稱比對：引數型別相依於樣板參數時（`std::sort(a, a + n)`），名稱取自 `OverloadedDeclRef`；Python 版比對空字串而漏判。
 - R03 加上 `ignore_own`：呼叫只可能落在提交自己定義的函式時不算違規；Python 版只看名稱，學生自己寫的 `sort` 也判違規。
+- 規則檔載入時嚴格檢查，下列情況直接報錯（含停用的規則）：最外層或規則內的未知欄位（`_` 開頭者視為註解）、`id` 重複、`ast` 規則缺 `kind` 或 `kind` 不存在、`regex` 規則缺 `pattern`。Python 版忽略未知欄位且不查 `id` 與 `pattern`。
+- `kind` 只認 clang 名稱（不分大小寫與底線）：`COMPOUND_ASSIGNMENT_OPERATOR`、`CONSTRUCTOR`、`DESTRUCTOR` 等與 clang 名稱不同的 Python 綁定名稱，Python 版可用，Rust 版報錯並提示正確名稱。
 
 ## 9. 已知風險
 - `ignore_own` 只能依樣板定義處查得到的候選判斷：定義一個自己的 `sort` 樣板或函式後，在另一個樣板內以相依引數呼叫不加限定的 `sort(v.begin(), v.end())`，實例化時 ADL 仍可能選到 `std::sort`，R03 不會回報。
