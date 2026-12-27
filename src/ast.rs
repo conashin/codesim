@@ -29,6 +29,11 @@ pub struct Node {
     pub ref_usr: String,
     pub ref_kind: String,
     pub is_def: bool,
+    /// name of a `CallExpr` whose callee depends on a template parameter (`spelling` is empty then)
+    pub callee: String,
+    /// `CallExpr` and `OverloadedDeclRef`: the functions that may be meant, each as the USRs of the
+    /// declaration and of the templates it was instantiated from
+    pub targets: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -87,6 +92,20 @@ struct Ctx<'a> {
 
 const UNARY_PREFIX: &[&str] = &["*", "&", "++", "--", "-", "!", "~", "+"];
 
+// SAFETY contract: `cursor` must be a non-null cursor of a live translation unit.
+unsafe fn usrs(mut cursor: CXCursor) -> Vec<String> {
+    let mut out = vec![cx(clang_getCursorUSR(cursor))];
+    // a member template of a class template is two steps away from its definition
+    for _ in 0..8 {
+        cursor = clang_getSpecializedCursorTemplate(cursor);
+        if clang_Cursor_isNull(cursor) != 0 {
+            break;
+        }
+        out.push(cx(clang_getCursorUSR(cursor)));
+    }
+    out
+}
+
 // SAFETY contract: `tu` must be a live translation unit and `range` must belong to it.
 unsafe fn tokens(tu: CXTranslationUnit, range: CXSourceRange) -> Vec<String> {
     let mut toks: *mut CXToken = ptr::null_mut();
@@ -136,7 +155,14 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
             if clang_Cursor_isNull(r) == 0 {
                 node.ref_usr = cx(clang_getCursorUSR(r));
                 node.ref_kind = cx(clang_getCursorKindSpelling(clang_getCursorKind(r)));
+                if node.kind == "CallExpr" {
+                    node.targets = vec![usrs(r)];
+                }
             }
+        }
+        if node.kind == "OverloadedDeclRef" {
+            node.targets =
+                (0..clang_getNumOverloadedDecls(cursor)).map(|i| usrs(clang_getOverloadedDecl(cursor, i))).collect();
         }
         let is_binop = matches!(node.kind.as_str(), "BinaryOperator" | "CompoundAssignOperator");
         let is_unop = node.kind == "UnaryOperator";
@@ -157,6 +183,7 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
         ctx.parent = Some(idx);
         clang_visitChildren(cursor, visit, data);
         ctx.parent = saved;
+        ctx.tree.name_dependent_call(idx);
 
         if is_binop || is_unop {
             let toks = tokens(ctx.tu, clang_getCursorExtent(cursor));
@@ -285,6 +312,22 @@ impl Tree {
             }
         }
         out
+    }
+
+    /// A call that depends on a template parameter refers to no declaration and has no spelling:
+    /// its name and candidates are on the `OverloadedDeclRef` below the callee.
+    fn name_dependent_call(&mut self, i: usize) {
+        let n = &self.nodes[i];
+        if n.kind != "CallExpr" || !n.spelling.is_empty() || !n.ref_usr.is_empty() {
+            return;
+        }
+        let Some(&first) = n.children.first() else { return };
+        let callee = self.peel(first);
+        let named = self.nodes[callee].children.iter().find(|&&c| self.nodes[c].kind == "OverloadedDeclRef");
+        if let Some(&r) = named {
+            self.nodes[i].callee = self.nodes[r].spelling.clone();
+            self.nodes[i].targets = self.nodes[r].targets.clone();
+        }
     }
 
     /// Skip transparent wrappers downwards.

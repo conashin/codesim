@@ -57,6 +57,9 @@ pub struct Rule {
     pub spelling: Option<String>,
     pub spelling_regex: Option<String>,
     pub operator: Option<String>,
+    /// ast `CallExpr`: a call that can only reach functions the submission defines is not a hit
+    #[serde(default)]
+    pub ignore_own: bool,
     pub pattern: Option<String>,
     #[serde(default = "d_clean")]
     pub on: String,
@@ -187,17 +190,23 @@ fn ast_hits(rule: &Rule, tree: &Tree) -> Result<Vec<Hit>> {
     }
     let sp_re = rule.spelling_regex.as_deref().map(|p| re(p, &rule.id)).transpose()?;
     let mut seen = std::collections::HashSet::new();
+    let own = tree.user_func_usrs();
     for n in &tree.nodes {
         if norm_kind(&n.kind) != want {
             continue;
         }
-        if rule.spelling.as_ref().is_some_and(|s| s != &n.spelling) {
+        let name = if n.spelling.is_empty() { &n.callee } else { &n.spelling };
+        if rule.spelling.as_ref().is_some_and(|s| s != name) {
             continue;
         }
-        if sp_re.as_ref().is_some_and(|r| !r.is_match(&n.spelling)) {
+        if sp_re.as_ref().is_some_and(|r| !r.is_match(name)) {
             continue;
         }
         if rule.operator.as_ref().is_some_and(|o| o != &n.op) {
+            continue;
+        }
+        let is_own = |usrs: &Vec<String>| usrs.iter().any(|u| own.contains(u.as_str()));
+        if rule.ignore_own && !n.targets.is_empty() && n.targets.iter().all(is_own) {
             continue;
         }
         if seen.insert((n.file.clone(), n.line, n.col)) {
@@ -314,4 +323,103 @@ pub fn check_syscalls(sub: &str, traces: Option<&[(String, Vec<Event>)]>, rules:
         out.push(judge(sub, rule, hits, String::new()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::snippet;
+
+    /// lines reported by the default rule R03; None = libclang is missing
+    fn r03(src: &str) -> Option<Vec<u32>> {
+        let mut rules = load_rules(None).unwrap().0;
+        rules.retain(|r| r.id == "R03");
+        let mut out = None;
+        snippet(src, |tree, file| {
+            let files = [file.to_path_buf()];
+            let input = StaticInput {
+                sub: "t",
+                lang: Lang::Cpp,
+                files: &files,
+                tree: Some(tree),
+                ast_unavailable: "",
+                ast_unverified: None,
+                diags: None,
+            };
+            let result = check_static(&input, &rules).unwrap().remove(0);
+            out = Some(result.hits.iter().map(|h| h.loc.split(':').next().unwrap().parse().unwrap()).collect());
+        });
+        out
+    }
+
+    #[test]
+    fn r03_catches_calls_with_dependent_arguments() {
+        let src = "#include <algorithm>
+#include <cstdlib>
+template <class T> void a(T *p, int n) { std::sort(p, p + n); }
+template <class T> void b(T *p, int n) { std::stable_sort(p, p + n); }
+template <class T> void c(T *p, int n) { (std::sort)(p, p + n); }
+template <class T> void d(T *p, int n) { qsort(p, n, sizeof(T), 0); }
+template <class T> void e(T p, T q) { sort(p, q); }
+using namespace std;
+template <class T> void f(T *p, int n) { sort(p, p + n); }
+template <class T> void g(T v) { sort<typename T::iterator>(v.begin(), v.end()); }";
+        let Some(hits) = r03(src) else { return };
+        assert_eq!(hits, [3, 4, 5, 6, 7, 9, 10]);
+    }
+
+    #[test]
+    fn r03_accepts_functions_the_submission_defines() {
+        let src = "void qsort(int *, int);
+void sort(int *p, int n) { qsort(p, n); }
+void qsort(int *, int) {}
+namespace me {
+template <class T> void stable_sort(T *p, int n) { if (n > 1) stable_sort(p + 1, n - 1); }
+}
+struct S {
+    void sort() {}
+    void run() { sort(); this->sort(); }
+    friend void sort(S &) {}
+};
+template <class T> struct Q {
+    template <class U> void sort(U) {}
+    void qsort() {}
+    void run() { sort(1); qsort(); }
+};
+template <class T> void dependent(T *p) { sort(p, 1); me::stable_sort(p, 1); }
+int main() {
+    int a[2] = {2, 1};
+    sort(a, 2);
+    me::stable_sort(a, 2);
+    me::stable_sort<int>(a, 2);
+    S s;
+    s.run();
+    s.sort();
+    sort(s);
+    Q<int> q;
+    q.sort(2);
+    q.qsort();
+    q.run();
+    dependent(a);
+}";
+        let Some(hits) = r03(src) else { return };
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn r03_is_not_fooled_by_a_declaration_without_body() {
+        let src = "#include <algorithm>
+#include <list>
+extern \"C\" void qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *));
+void sort(int *, int) {}
+template <class T> void both(T *p, int n) { using std::sort; sort(p, p + n); }
+void use(int *p) {
+    qsort(p, 1, sizeof(int), 0);
+    std::sort(p, p + 1);
+    std::list<int> l;
+    l.sort();
+}";
+        let Some(hits) = r03(src) else { return };
+        assert_eq!(hits, [5, 7, 8, 10]);
+    }
 }

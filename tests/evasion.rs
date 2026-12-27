@@ -125,3 +125,26 @@ fn line_control_never_yields_a_pass() {
         assert!(note.contains("無法確認"), "{sub}: {note}");
     }
 }
+
+#[test]
+fn r03_judges_the_callee_and_not_only_its_name() {
+    let template = "#include <algorithm>\ntemplate <class T> void s(T *a, int n) { std::sort(a, a + n); }\n\
+int main() {\n    int a[2] = {2, 1};\n    s(a, 2);\n}\n";
+    let own = "void sort(int *, int) {}\nint main() {\n    int a[2] = {2, 1};\n    sort(a, 2);\n}\n";
+    // the definition lives in another translation unit than the call
+    let files = [
+        ("template.cpp", template.to_string()),
+        ("own.cpp", own.to_string()),
+        ("multi/util.h", "void sort(int *, int);\n".to_string()),
+        ("multi/util.cpp", "#include \"util.h\"\nvoid sort(int *, int) {}\n".to_string()),
+        (
+            "multi/main.cpp",
+            "#include \"util.h\"\nint main() {\n    int a[2] = {2, 1};\n    sort(a, 2);\n}\n".to_string(),
+        ),
+    ];
+    let Some(v) = analyse("r03", &files) else { return };
+    let status = |sub: &str| v["submissions"][sub]["rules"]["R03"]["status"].as_str().unwrap_or("?").to_string();
+    assert_eq!(status("template"), "違規");
+    assert_eq!(status("own"), "通過");
+    assert_eq!(status("multi"), "通過");
+}

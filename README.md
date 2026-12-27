@@ -121,7 +121,7 @@ chmod -R go-rwx submissions tests
 
 | `type` | 欄位 | 比對對象 |
 |---|---|---|
-| `ast` | `kind`，可加 `spelling`、`spelling_regex`、`operator` | clang 語法樹 |
+| `ast` | `kind`，可加 `spelling`、`spelling_regex`、`operator`、`ignore_own` | clang 語法樹 |
 | `regex` | `pattern`，`on` 為 `clean`（預設，去除註解與字串）或 `raw` | 原始碼 |
 | `syscall` | `token_regex`（名稱與類別，如 `openat:…`）、`args_regex` | 執行期的系統呼叫 |
 | `lint` | `pattern` | 診斷代號，如 `-Wunused-variable`、`performance-avoid-endl` |
@@ -129,6 +129,7 @@ chmod -R go-rwx submissions tests
 - 正規表示式採 Rust `regex` 語法，**不支援前後查找與反向參照**。
 - `feature_regex` 是「靜態特徵」的計數項目：同名覆蓋內建項目，新名稱則附加。
 - 常用 `kind`：`ARRAY_SUBSCRIPT_EXPR`、`UNARY_OPERATOR`（配 `operator`）、`CALL_EXPR`（配 `spelling` / `spelling_regex`）、`GOTO_STMT`、`FOR_STMT`、`WHILE_STMT`、`CXX_FOR_RANGE_STMT`、`RECURSION`（本工具特有：函式直接呼叫自己）。
+- `ignore_own: true`（搭配 `CALL_EXPR`，預設 `false`）：呼叫只可能落在提交自己**定義**的函式時不列入；只有宣告、沒有本體者照常列入。內建 R03 已開啟，自訂規則檔需自行加上。
 
 禁止 `arr[i]` 請用 `ast` 而非 `regex`：regex 會誤判 `int a[10]`、`new int[n]`、lambda `[&]`，也抓不到 `3[arr]` 或 `#define AT(a,i) a[i]`。
 
