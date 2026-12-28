@@ -103,7 +103,8 @@ pub fn to_json(a: &Analysis) -> Value {
         "elapsed_sec": a.elapsed_sec,
         "sandbox": {
             "strace": sb.strace, "namespaces": sb.namespaces, "mount_ns": sb.mount_ns, "pid_ns": sb.pid_ns,
-            "privdrop": sb.privdrop, "valgrind": sb.valgrind, "jobs": sb.jobs, "notes": sb.notes,
+            "privdrop": sb.privdrop, "valgrind": sb.valgrind, "jobs": sb.jobs, "run_jobs": sb.run_jobs,
+            "notes": sb.notes,
         },
         "libclang": a.libclang.as_ref().err().map_or("ok", String::as_str),
         "lint_tools": a.lint_tools,

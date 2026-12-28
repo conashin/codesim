@@ -2,24 +2,30 @@
 //!
 //! Layers (each is used when the host supports it, and reported in the Excel '設定' sheet):
 //!  1. rlimits      CPU time, address space, output file size, open files, no core dumps; under
-//!     strace the CPU limit is set on the tracees only, so tracing does not use it up
+//!     strace the CPU limit is set on the tracees only, so tracing does not use it up. The CPU time
+//!     actually used is measured as well: a program may get past the signal the rlimit sends
 //!  2. wall clock   timeout; the whole process group is killed
 //!  3. namespaces   `unshare -n -i -m -p`: empty network namespace, private IPC, a PID namespace and
 //!     /proc of its own for every compile and run, and a private mount namespace where the world-
-//!     writable directories are throw-away tmpfs and the submissions and tests are covered up.
+//!     writable directories are throw-away tmpfs and the submissions and tests are covered up. The
+//!     mount namespace also gets a `/dev` of its own and keeps no access times.
 //!     Without the PID namespace submissions are handled one at a time.
 //!  4. privileges   the tracee runs as `nobody` (strace -u); compilers and linters via setpriv
 //!  5. syscalls     `strace -f` records every syscall; dangerous ones are *intercepted* by fault
-//!     injection (they return EPERM and never reach the kernel). With `--allow-threads`, `clone`
-//!     goes through, so a seccomp filter refuses what would make a child the tracer does not see
+//!     injection (they return EPERM and never reach the kernel). What depends on the arguments is
+//!     refused by a seccomp filter on every run: memory charged to no process, locks and other
+//!     meeting places on shared files, and with `--allow-threads` (where `clone` goes through) a
+//!     child the tracer does not see
 //!  6. filesystem   fresh working directory per run; outputs and trace files are readable by root
-//!     only; whatever a tracee could have written is read back without following links
+//!     only and out of reach of other runs; whatever a tracee could have written is read back
+//!     without following links
 use crate::lang::{Lang, Submission};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -37,7 +43,7 @@ const LINK_UNIFORM_C: &[&str] = &["-Wl,--no-as-needed", "-lm", "-Wl,--as-needed"
 /// uid and gid of `nobody`
 const NOBODY: u32 = 65534;
 const SETPRIV: &[&str] = &["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--"];
-/// `codesim __sandbox-init <report> <command>...`: see `init_main`
+/// `codesim __sandbox-init <report> <filter> <dev stage> <mount ns> <command>...`: see `init_main`
 pub const INIT_SUBCOMMAND: &str = "__sandbox-init";
 /// PATH of everything started here, the probes included
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -68,6 +74,14 @@ const BLOCK_NETWORK: &[&str] = &[
     "recvmsg",
 ];
 const BLOCK_SYSTEM: &[&str] = &[
+    // files without a name: their pages are charged to no process, so no limit counts them
+    "memfd_create",
+    "memfd_secret",
+    // a pipe keeps the pages it is handed this way, also when their file or process has let go of them
+    "vmsplice",
+    "splice",
+    // the kernel log is one for the whole host
+    "syslog",
     "ptrace",
     "kill",
     "tkill",
@@ -155,22 +169,105 @@ const BLOCK_FS: &[&str] = &[
     "mknod",
     "mknodat",
 ];
+/// Ways for two runs to meet, or to leave a mark, on something that no namespace copies. Intercepted
+/// while profiling too, unlike `BLOCK_FS`.
+const BLOCK_SHARED: &[&str] = &[
+    // locks and file notifications are attached to the inode of a system file, which every run sees
+    "flock",
+    "inotify_init",
+    "inotify_init1",
+    "inotify_add_watch",
+    "fanotify_init",
+    "fanotify_mark",
+    // timestamps of files anyone may write to
+    "utime",
+    "utimes",
+    "utimensat",
+    "futimesat",
+    // empty and probe the page cache
+    "fadvise64",
+    "preadv2",
+];
+/// The device nodes of the private `/dev`: nothing that hands data to another process.
+const DEVICES: &[(&str, u32, u32)] =
+    &[("null", 1, 3), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9)];
+/// address space valgrind needs for itself, on top of the program's limit
+const VALGRIND_MEM_MB: u64 = 448;
 
 /// Start-of-program marker: a constructor that runs after every shared-library initialiser and before
 /// the student's own code. Everything before its syscall is loader noise and is cut from the trace.
 pub const MARKER_PATH: &str = "/codesim-marker";
 const MARKER_FILE: &str = "zz_codesim_marker.c";
-const MARKER_SRC: &str = "#include <unistd.h>\n#include <fcntl.h>\n\
-__attribute__((constructor(101))) static void codesim_marker(void) { (void)access(\"/codesim-marker\", F_OK); }\n";
-const PY_LAUNCH: &str = "import os,sys;os.access('/codesim-marker',0);sys.argv=['main.py'];\
-exec(compile(open('main.py',encoding='utf-8').read(),'main.py','exec'),{'__name__':'__main__'})";
-/// Arguments: `w<dir>` (throw-away writable tmpfs) and `h<dir>` (empty, read-only), then `--` and
-/// the command. A mount that fails ends the script, so the probe notices.
-const MOUNT_SCRIPT: &str = "while [ \"$1\" != -- ]; do d=${1#?}; \
-case $1 in w*) o=size=32m,mode=1777 ;; *) o=ro,size=4k,mode=755 ;; esac; shift; \
-[ ! -d \"$d\" ] || mount -t tmpfs -o \"$o\" tmpfs \"$d\" || exit 125; done; shift; exec \"$@\"";
+/// Also turns a read-only shared mapping of a regular file, an ordinary way to read input, into a
+/// private one: nothing can be written through either, and the filter refuses shared mappings. A
+/// `mmap` of the program's own takes precedence over these weak ones. They are kept out of `.text`,
+/// so that the opcode comparison does not see them.
+const MARKER_SRC: &str = r#"#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define OWN __attribute__((section("codesim_marker_text")))
+__attribute__((constructor(101))) static void codesim_marker(void) { (void)access("/codesim-marker", F_OK); }
+OWN static void *codesim_marker_map(void *a, size_t n, int prot, int flags, int fd, long off) {
+    struct stat s;
+    if (prot == PROT_READ && (flags & MAP_SHARED) && !(flags & MAP_ANONYMOUS) && fstat(fd, &s) == 0 && S_ISREG(s.st_mode))
+        flags = (flags & ~MAP_SHARED) | MAP_PRIVATE;
+    return (void *)syscall(SYS_mmap, a, n, prot, flags, fd, off);
+}
+#ifdef __cplusplus
+#define NOTHROW __THROW
+extern "C" {
+#else
+#define NOTHROW
+#endif
+OWN __attribute__((weak)) void *mmap(void *a, size_t n, int prot, int flags, int fd, off_t off) NOTHROW {
+    return codesim_marker_map(a, n, prot, flags, fd, off);
+}
+OWN __attribute__((weak)) void *mmap64(void *a, size_t n, int prot, int flags, int fd, off64_t off) NOTHROW {
+    return codesim_marker_map(a, n, prot, flags, fd, off);
+}
+#ifdef __cplusplus
+}
+#endif
+"#;
+/// The same for Python, where `access=ACCESS_READ` alone asks for a shared mapping; an anonymous one
+/// is shared with nobody in a program that cannot fork.
+const PY_LAUNCH: &str = "import os,sys,mmap
+class _mmap(mmap.mmap):
+    def __new__(cls, fileno, length, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                access=mmap.ACCESS_DEFAULT, offset=0, **more):
+        usual = access == mmap.ACCESS_DEFAULT
+        reads = access == mmap.ACCESS_READ or (usual and prot == mmap.PROT_READ)
+        if flags & mmap.MAP_SHARED and (reads or fileno == -1) and (usual or flags == mmap.MAP_SHARED):
+            flags = flags & ~mmap.MAP_SHARED | mmap.MAP_PRIVATE
+            if not usual:
+                prot = mmap.PROT_READ if reads else mmap.PROT_READ | mmap.PROT_WRITE
+                access = mmap.ACCESS_DEFAULT
+        return super().__new__(cls, fileno, length, flags, prot, access, offset, **more)
+_mmap.__name__ = _mmap.__qualname__ = 'mmap'
+_mmap.__module__ = 'mmap'
+mmap.mmap = _mmap
+os.access('/codesim-marker', 0)
+sys.argv = ['main.py']
+exec(compile(open('main.py', encoding='utf-8').read(), 'main.py', 'exec'), {'__name__': '__main__'})
+";
+/// Arguments: `w<dir>` (throw-away writable tmpfs), `r<dir>` (the same content, read-only) and
+/// `h<dir>` (empty, read-only), then `--` and the command. A mount that fails ends the script, so the
+/// probe notices.
+const MOUNT_SCRIPT: &str = "while [ \"$1\" != -- ]; do k=$1; d=${1#?}; shift; [ -e \"$d\" ] || continue; \
+case $k in w*) mount -t tmpfs -o size=32m,nr_inodes=4096,mode=1777 tmpfs \"$d\" ;; \
+r*) mount --rbind \"$d\" \"$d\" && mount -o remount,bind,ro \"$d\" ;; \
+s*) mount -o remount,bind,ro \"$d\" || mount -t tmpfs -o ro,size=4k,mode=755 tmpfs \"$d\" ;; \
+*) mount -t tmpfs -o ro,size=4k,mode=755 tmpfs \"$d\" ;; esac || exit 125; done; shift; exec \"$@\"";
 /// World-writable directories that are replaced whether or not the scan finds them.
 const WRITABLE_DIRS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue"];
+/// Where else hosts keep shared directories. One found there, or at the top of `/`, may hold things a
+/// toolchain or a user needs: it becomes read-only instead of empty.
+const SHARED_PARENTS: &[&str] = &["/srv", "/opt", "/home", "/usr/local", "/mnt", "/media"];
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -197,6 +294,8 @@ pub struct SandboxInfo {
     pub pid_ns: bool,
     /// submissions actually handled at the same time
     pub jobs: usize,
+    /// untrusted programs that actually run at the same time
+    pub run_jobs: usize,
     pub privdrop: bool,
     pub valgrind: bool,
     pub blocked: Vec<String>,
@@ -241,8 +340,17 @@ pub struct Sandbox {
     ns_prefix: Vec<String>,
     /// copy of this executable that `nobody` can reach (init of every command and AST worker)
     helper: PathBuf,
-    /// installed in everything started here when `clone` is not intercepted
-    filter: Option<[libc::sock_filter; 12]>,
+    /// `clone` goes through, see `run_filter`
+    allow_threads: bool,
+    /// whether the seccomp filter can be installed here
+    can_confine: bool,
+    /// every command in a mount namespace gets a `/dev` of its own, assembled on `dev_stage`
+    private_dev: bool,
+    dev_stage: PathBuf,
+    /// `/tmp` in the sandbox is a tmpfs of its own, so compilers can use it
+    private_tmp: bool,
+    /// the mount namespace we are in: `init_main` must not rearrange the mounts of this one
+    mount_ns_id: OsString,
     /// compiled into every program, see `MARKER_PATH`
     marker: PathBuf,
     kill_on_exit: bool,
@@ -291,6 +399,7 @@ const VALGRIND_OPTS: &[&str] = &["--tool=callgrind", "--command-line-only=yes", 
 fn probe_valgrind(dir: &Path) -> Option<u32> {
     let log = dir.join("valgrind-probe.trace");
     let ok = clean_command("strace")
+        .env("TMPDIR", dir)
         .args(["-f", "-qq", "-e", "trace=execve", "-o"])
         .arg(&log)
         .arg("valgrind")
@@ -310,6 +419,69 @@ fn probe_valgrind(dir: &Path) -> Option<u32> {
 
 fn chmod(p: &Path, mode: u32) {
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
+}
+
+/// Open a directory, never through a link, and let its owner change it.
+fn own_dir(p: &Path) -> io::Result<File> {
+    let open = || OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p);
+    let dir = open().or_else(|e| {
+        if e.kind() != io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+        // only happens without root, where a tracee has no more rights than this process
+        chmod(p, 0o700);
+        open()
+    })?;
+    let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
+    Ok(dir)
+}
+
+/// Remove a tree that a sandboxed program may have written to. Its depth is the program's choice, so
+/// nothing here recurses: directories are moved up to `root` before they are emptied, which also keeps
+/// every path short. Entries are reached through the descriptor of their directory, so that a process
+/// which outlived its run cannot lead the removal elsewhere with a link.
+fn remove_tree(root: &Path) {
+    let below = |dir: &File, name: &OsStr| PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+    let Ok(top) = own_dir(root) else { return };
+    let mut moved = 0u64;
+    // names in `root` still to be emptied; None is `root` itself
+    let mut left: Vec<Option<OsString>> = vec![None];
+    while let Some(name) = left.pop() {
+        let opened = match &name {
+            Some(name) => own_dir(&below(&top, name)).map(Some),
+            None => Ok(None),
+        };
+        let Ok(opened) = opened else { continue };
+        let dir = opened.as_ref().unwrap_or(&top);
+        let here = below(dir, OsStr::new("."));
+        for entry in fs::read_dir(here).into_iter().flatten().flatten() {
+            let path = below(dir, &entry.file_name());
+            // of the entry itself: links are removed, not followed
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_file(path);
+            } else if opened.is_none() {
+                left.push(Some(entry.file_name()));
+            } else {
+                let (up, to) = loop {
+                    moved += 1;
+                    let up = OsString::from(format!("codesim_{moved}"));
+                    let to = below(&top, &up);
+                    if fs::symlink_metadata(&to).is_err() {
+                        break (up, to);
+                    }
+                };
+                // a directory that its owner may not write to cannot get another parent
+                let _ = own_dir(&path);
+                if fs::rename(path, to).is_ok() {
+                    left.push(Some(up));
+                }
+            }
+        }
+        if let Some(name) = &name {
+            let _ = fs::remove_dir(below(&top, name));
+        }
+    }
+    let _ = fs::remove_dir(root);
 }
 
 /// A new file only its owner can read: the tracees can reach into the sandbox root.
@@ -373,25 +545,200 @@ pub fn source_args(rel_sources: &[String]) -> Vec<String> {
 /// The parent of every command. In a PID namespace it is PID 1: the kernel does not deliver signals
 /// with their default action to that process, so neither strace nor the program may be it, and
 /// everything left in the namespace dies with us. Without one it takes over the orphans, and ends
-/// whatever the command leaves behind. How the command ended is written to `report`, which only
-/// root can reach.
+/// whatever the command leaves behind. How the command ended and the CPU time it used are written to
+/// `report`, which only root can reach.
 pub fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let report = PathBuf::from(args.next().context("缺少狀態檔路徑")?);
+    let filter = match args.next().context("缺少過濾器種類")?.to_str() {
+        Some("single") => Some(run_filter(false)),
+        Some("threads") => Some(run_filter(true)),
+        _ => None,
+    };
+    let stage = args.next().context("缺少 /dev 路徑")?;
+    let outer_ns = args.next().context("缺少 mount namespace")?;
     let program = args.next().context("缺少指令")?;
     let is_init = std::process::id() == 1;
     if !is_init {
         // SAFETY: prctl with integer arguments only.
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) };
     }
-    let status = Command::new(&program).args(args).status().context("無法啟動指令")?;
-    if !is_init {
-        end_leftovers();
+    // when memory runs out the kernel takes what is run here rather than codesim, which stays at 0
+    let _ = fs::write("/proc/self/oom_score_adj", "1000");
+    if stage != "-" {
+        // never the mounts of the host: this must be a mount namespace of our own
+        if outer_ns.is_empty()
+            || fs::read_link("/proc/self/ns/mnt").context("讀不到 mount namespace")?.as_os_str() == outer_ns
+        {
+            bail!("不在獨立的 mount namespace 中");
+        }
+        private_dev(Path::new(&stage)).context("無法建立私有 /dev")?;
+        quiet_mounts();
     }
+    let mut command = Command::new(&program);
+    command.args(args);
+    if let Some(filter) = filter {
+        // SAFETY: `install_filter` is async-signal-safe.
+        unsafe { command.pre_exec(move || install_filter(&filter)) };
+    }
+    let mut child = command.spawn().context("無法啟動指令")?;
+    // read while the command is a zombie: what it used itself and what its children did stay apart
+    let (own, children) = wait_for_exit(child.id()).and_then(|()| cpu_ms(child.id())).unwrap_or((0, 0));
+    let status = child.wait().context("無法等待指令")?;
+    let orphans = if is_init { reap_exited() } else { end_leftovers() };
     let line = match status.signal() {
         Some(sig) => format!("signal {sig}"),
         None => format!("exit {}", status.code().unwrap_or(1)),
     };
-    fs::write(&report, line).with_context(|| format!("無法寫入 {}", report.display()))
+    fs::write(&report, format!("{line}\ncpu {own} {}\n", children + orphans))
+        .with_context(|| format!("無法寫入 {}", report.display()))
+}
+
+/// Wait until our child has ended, leaving it to be reaped.
+fn wait_for_exit(pid: u32) -> Option<()> {
+    loop {
+        // SAFETY: `info` is a plain structure that waitid fills in; WNOWAIT leaves the child be.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        if rc == 0 {
+            return Some(());
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
+/// (own, waited-for children) CPU time of a process in milliseconds
+fn cpu_ms(pid: u32) -> Option<(u64, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    parse_stat(&stat, u64::try_from(ticks).ok().filter(|&t| t > 0)?)
+}
+
+/// utime + stime and cutime + cstime of a `/proc/<pid>/stat` line. The command name, which the
+/// program chooses, is in parentheses and may hold anything: fields are counted after the last one.
+fn parse_stat(stat: &str, ticks: u64) -> Option<(u64, u64)> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(11);
+    let mut next = || fields.next()?.parse::<u64>().ok();
+    let (own, children) = (next()? + next()?, next()? + next()?);
+    Some((own * 1000 / ticks, children * 1000 / ticks))
+}
+
+/// Reap one child without waiting, adding the CPU time it used to `ms`. Returns what `wait4` does.
+fn reap_one(ms: &mut u64) -> libc::pid_t {
+    // SAFETY: `usage` is a plain structure that wait4 fills in; no status is asked for.
+    let (pid, usage) = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        (libc::wait4(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL, &mut usage), usage)
+    };
+    if pid > 0 {
+        let of = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
+        *ms += of(usage.ru_utime) + of(usage.ru_stime);
+    }
+    pid
+}
+
+/// CPU time of the orphans that have ended.
+fn reap_exited() -> u64 {
+    let mut ms = 0;
+    while reap_one(&mut ms) > 0 {}
+    ms
+}
+
+fn c_path(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other)
+}
+
+fn mount(source: &Path, target: &Path, fstype: &str, flags: libc::c_ulong, data: &str) -> io::Result<()> {
+    let (source, target) = (c_path(source)?, c_path(target)?);
+    let (fstype, data) =
+        (CString::new(fstype).map_err(io::Error::other)?, CString::new(data).map_err(io::Error::other)?);
+    // SAFETY: all four pointers are NUL-terminated strings that outlive the call.
+    let rc = unsafe { libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data.as_ptr().cast()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Replace `/dev`, which is the host's, with one that holds `DEVICES` and an empty `shm`: no
+/// pseudo-terminals, and inodes of its own, so that nothing done to them shows elsewhere.
+fn private_dev(stage: &Path) -> io::Result<()> {
+    let tmpfs = Path::new("tmpfs");
+    mount(tmpfs, stage, "tmpfs", libc::MS_NOSUID | libc::MS_NOEXEC, "size=64k,nr_inodes=64,mode=755")?;
+    for &(name, major, minor) in DEVICES {
+        let node = stage.join(name);
+        let path = c_path(&node)?;
+        // SAFETY: a NUL-terminated path that outlives the call.
+        if unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o666, libc::makedev(major, minor)) } != 0 {
+            // a user namespace may not make device nodes: the host's one then, which is the same
+            // for every run
+            File::create(&node)?;
+            mount(&Path::new("/dev").join(name), &node, "", libc::MS_BIND, "")?;
+        } else {
+            chmod(&node, 0o666);
+        }
+    }
+    for (name, to) in [("fd", "/proc/self/fd"), ("stdin", "fd/0"), ("stdout", "fd/1"), ("stderr", "fd/2")] {
+        std::os::unix::fs::symlink(to, stage.join(name))?;
+    }
+    let shm = stage.join("shm");
+    fs::create_dir(&shm)?;
+    mount(tmpfs, &shm, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "size=32m,nr_inodes=4096,mode=1777")?;
+    mount(stage, Path::new("/dev"), "", libc::MS_MOVE, "")
+}
+
+/// Undo the octal escapes of `/proc/self/mountinfo`.
+fn unescape(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = (bytes[i] == b'\\')
+            .then(|| bytes.get(i + 1..i + 4))
+            .flatten()
+            .and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        out.push(code.unwrap_or(bytes[i]));
+        i += if code.is_some() { 4 } else { 1 };
+    }
+    PathBuf::from(OsStr::from_bytes(&out))
+}
+
+/// Stop recording access times, which would tell a later run what an earlier one has read, and cover
+/// further mounts of the devices left out of `/dev`. Best effort: a locked mount stays as it is.
+fn quiet_mounts() {
+    let Ok(info) = fs::read_to_string("/proc/self/mountinfo") else { return };
+    for line in info.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(point), Some(options)) = (fields.get(4), fields.get(5)) else { continue };
+        let point = unescape(point);
+        // ours, and a per-namespace one
+        if point.starts_with("/dev") || point.starts_with("/proc") {
+            continue;
+        }
+        let kind = line.split_once(" - ").and_then(|(_, rest)| rest.split(' ').next());
+        if matches!(kind, Some("devpts" | "devtmpfs" | "mqueue")) {
+            let _ = mount(Path::new("tmpfs"), &point, "tmpfs", libc::MS_RDONLY, "size=4k,mode=755");
+            continue;
+        }
+        // a remount sets the flags anew: the others have to be given again
+        let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOATIME;
+        for option in options.split(',') {
+            flags |= match option {
+                "ro" => libc::MS_RDONLY,
+                "nosuid" => libc::MS_NOSUID,
+                "nodev" => libc::MS_NODEV,
+                "noexec" => libc::MS_NOEXEC,
+                "nosymfollow" => 256, // MS_NOSYMFOLLOW
+                _ => 0,
+            };
+        }
+        let _ = mount(Path::new("none"), &point, "", flags, "");
+    }
 }
 
 /// Kill every child of `parent`.
@@ -407,13 +754,13 @@ fn kill_children(parent: u32) {
 }
 
 /// Kill and reap the processes a command left behind. As their subreaper we are their parent, or
-/// become it when their own parent dies.
-fn end_leftovers() {
+/// become it when their own parent dies. Returns the CPU time they used.
+fn end_leftovers() -> u64 {
     let until = Instant::now() + LEFTOVER_GRACE;
+    let mut ms = 0;
     while Instant::now() < until {
-        // SAFETY: waitpid without a status pointer only reaps our own children.
-        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) } {
-            -1 => return, // none left
+        match reap_one(&mut ms) {
+            -1 => break, // none left
             0 => {
                 kill_children(std::process::id());
                 std::thread::sleep(Duration::from_millis(1));
@@ -421,34 +768,100 @@ fn end_leftovers() {
             _ => {}
         }
     }
+    ms
 }
 
-/// seccomp filter for when `clone` goes through (`--allow-threads`): a child made with
-/// `CLONE_UNTRACED` is not traced, so nothing it did would be intercepted. The flags of `clone3` are
-/// behind a pointer a filter cannot follow: it is reported as missing and glibc falls back to
-/// `clone`. The 32-bit and x32 entries have numbers of their own and are refused as a whole.
-fn untraced_filter() -> [libc::sock_filter; 12] {
+/// seccomp filter of every run, for what strace cannot tell apart or what has to hold without it:
+/// - memory charged to no process: files without a name, and shared mappings, whose pages stay
+///   allocated after `MADV_DONTNEED` or a partial `munmap` (a seccomp filter cannot see that a
+///   descriptor is `/dev/zero`, so every shared mapping is refused);
+/// - meeting places on files that every run sees: record locks, leases, directory notifications and
+///   futexes keyed on a file. The `fcntl` commands are an allow-list;
+/// - with `--allow-threads`, where `clone` goes through: a child made with `CLONE_UNTRACED` is not
+///   traced, so nothing it did would be intercepted. The flags of `clone3` are behind a pointer a
+///   filter cannot follow: it is reported as missing and glibc falls back to `clone`. Threads wake
+///   each other through futexes that are not marked private (libstdc++ static initialisation), so
+///   those are left alone and the runs take turns instead.
+///
+/// The 32-bit and x32 entries have numbers of their own and are refused as a whole.
+fn run_filter(allow_threads: bool) -> Vec<libc::sock_filter> {
     let op = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter { code: code as u16, jt, jf, k };
     let load = |offset| op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, offset, 0, 0);
     let jump = |test, k, jt, jf| op(libc::BPF_JMP | test | libc::BPF_K, k, jt, jf);
     let ret = |k| op(libc::BPF_RET | libc::BPF_K, k, 0, 0);
-    // offsets into `struct seccomp_data`; jump targets count from the next instruction
-    [
-        /* 0 */ load(4),
-        /* 1 */ jump(libc::BPF_JEQ, AUDIT_ARCH, 0, 9),
-        /* 2 */ load(0),
+    let allow = ret(libc::SECCOMP_RET_ALLOW);
+    let errno = |e: i32| ret(libc::SECCOMP_RET_ERRNO | e as u32);
+    // offsets into `struct seccomp_data` (the low half of an argument); jump targets count from the
+    // next instruction
+    let argument = |n: u32| 16 + 8 * n;
+    let mut filter = vec![
+        load(4),
+        jump(libc::BPF_JEQ, AUDIT_ARCH, 1, 0),
+        errno(libc::ENOSYS),
+        load(0),
         // -1 is what strace puts in place of a call it refuses
-        /* 3 */
-        jump(libc::BPF_JEQ, u32::MAX, 6, 0),
-        /* 4 */ jump(libc::BPF_JGE, 0x4000_0000, 6, 0),
-        /* 5 */ jump(libc::BPF_JEQ, libc::SYS_clone3 as u32, 5, 0),
-        /* 6 */ jump(libc::BPF_JEQ, libc::SYS_clone as u32, 0, 3),
-        /* 7 */ load(16), // low half of the first argument: the flags
-        /* 8 */ jump(libc::BPF_JSET, libc::CLONE_UNTRACED as u32, 0, 1),
-        /* 9 */ ret(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        /* 10 */ ret(libc::SECCOMP_RET_ALLOW),
-        /* 11 */ ret(libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
-    ]
+        jump(libc::BPF_JEQ, u32::MAX, 0, 1),
+        allow,
+        jump(libc::BPF_JGE, 0x4000_0000, 0, 1),
+        errno(libc::EPERM),
+    ];
+    // every block ends the filter, so the next test still has the system call number loaded
+    let mut on = |nr: libc::c_long, block: &[libc::sock_filter]| {
+        filter.push(jump(libc::BPF_JEQ, nr as u32, 0, block.len() as u8));
+        filter.extend_from_slice(block);
+    };
+    let if_set = |n, bits| [load(argument(n)), jump(libc::BPF_JSET, bits, 0, 1), errno(libc::EPERM), allow];
+    let unless_set = |n, bits| [load(argument(n)), jump(libc::BPF_JSET, bits, 1, 0), errno(libc::EPERM), allow];
+
+    let refused = [
+        libc::SYS_memfd_create,
+        libc::SYS_memfd_secret,
+        libc::SYS_shmget,
+        // pipes that keep pages of files and of the process alive after those are gone
+        libc::SYS_vmsplice,
+        libc::SYS_splice,
+        // what a queue or a set of semaphores holds is kernel memory of no process
+        libc::SYS_msgget,
+        libc::SYS_semget,
+        // without strace too: a ring makes the calls refused here without making them
+        libc::SYS_io_uring_setup,
+    ];
+    for nr in refused {
+        on(nr, &[errno(libc::EPERM)]);
+    }
+    // the same hold on pages as `splice`; programs copy by hand when told the call does not exist
+    on(libc::SYS_sendfile, &[errno(libc::ENOSYS)]);
+    // MAP_SHARED and MAP_SHARED_VALIDATE are the kinds with the lowest bit set
+    on(libc::SYS_mmap, &if_set(3, libc::MAP_SHARED as u32));
+
+    let commands = [
+        libc::F_DUPFD,
+        libc::F_GETFD,
+        libc::F_SETFD,
+        libc::F_GETFL,
+        libc::F_SETFL,
+        libc::F_DUPFD_CLOEXEC,
+        libc::F_GETPIPE_SZ,
+    ];
+    let mut fcntl = vec![load(argument(1))];
+    let tests = commands.iter().enumerate();
+    fcntl.extend(tests.map(|(i, &c)| jump(libc::BPF_JEQ, c as u32, (commands.len() - i) as u8, 0)));
+    fcntl.extend([errno(libc::EPERM), allow]);
+    on(libc::SYS_fcntl, &fcntl);
+
+    if allow_threads {
+        on(libc::SYS_clone3, &[errno(libc::ENOSYS)]);
+        on(libc::SYS_clone, &if_set(0, libc::CLONE_UNTRACED as u32));
+    } else {
+        on(libc::SYS_futex, &unless_set(1, libc::FUTEX_PRIVATE_FLAG as u32));
+    }
+    // futex_waitv, cachestat (says what is in the page cache), futex_wake, futex_wait and
+    // futex_requeue: newer than anything here needs, and numbered alike on all architectures
+    for nr in [449, 451, 454, 455, 456] {
+        on(nr, &[errno(libc::ENOSYS)]);
+    }
+    filter.push(allow);
+    filter
 }
 
 /// Install a seccomp filter in this process and all it starts. Async-signal-safe, so that it can run
@@ -469,11 +882,17 @@ fn install_filter(filter: &[libc::sock_filter]) -> io::Result<()> {
 }
 
 /// Whether the filter can be installed on this host.
-fn can_filter(filter: [libc::sock_filter; 12]) -> bool {
+fn can_filter(filter: Vec<libc::sock_filter>) -> bool {
     let mut c = clean_command("true");
     // SAFETY: `install_filter` is async-signal-safe.
     unsafe { c.pre_exec(move || install_filter(&filter)) };
     c.status().is_ok_and(|s| s.success())
+}
+
+/// (own, children) CPU milliseconds: the second line written by `init_main`
+fn parse_cpu(text: &str) -> Option<(u64, u64)> {
+    let (own, children) = text.strip_prefix("cpu ")?.split_once(' ')?;
+    Some((own.parse().ok()?, children.parse().ok()?))
 }
 
 /// (exit code, signal) as written by `init_main`
@@ -511,18 +930,50 @@ fn can_cover(dir: &Path, root: &Path) -> bool {
     !root.starts_with(dir) && !needed.iter().any(|n| Path::new(n).starts_with(dir))
 }
 
-/// `w<dir>` / `h<dir>` arguments of `MOUNT_SCRIPT`, the directories that cannot be hidden, and the
-/// writable ones that cannot be replaced because the sandbox works below them.
+/// Mount points strictly below `dir`: a read-only remount reaches only the mount it names.
+fn submounts(dir: &Path) -> Vec<PathBuf> {
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut found: Vec<PathBuf> = info
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4).map(unescape))
+        .filter(|p| p != dir && p.starts_with(dir))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// `w<dir>` / `r<dir>` / `s<mount below it>` / `h<dir>` arguments of `MOUNT_SCRIPT`, the directories that cannot be hidden,
+/// and the writable ones that cannot be replaced because the sandbox works below them.
 fn mount_args(root: &Path, hide: &[PathBuf]) -> (Vec<String>, Vec<PathBuf>, Vec<PathBuf>) {
     let mut writable: Vec<PathBuf> = WRITABLE_DIRS.iter().map(PathBuf::from).collect();
     for top in ["/run", "/var", "/dev"] {
         world_writable(Path::new(top), 2, &mut writable);
     }
-    writable.sort();
-    writable.dedup();
-    let (covered, kept): (Vec<&PathBuf>, Vec<&PathBuf>) = writable.iter().partition(|d| can_cover(d, root));
-    let mut args: Vec<String> = covered.iter().filter_map(|d| Some(format!("w{}", d.to_str()?))).collect();
-    let kept: Vec<PathBuf> = kept.into_iter().cloned().collect();
+    let mut shared = Vec::new();
+    world_writable(Path::new("/"), 0, &mut shared);
+    for top in SHARED_PARENTS {
+        world_writable(Path::new(top), 2, &mut shared);
+    }
+    shared.retain(|d| !writable.contains(d));
+    // sorted by path, so that a directory is mounted before the ones below it
+    let mut found: Vec<(&PathBuf, char)> =
+        writable.iter().map(|d| (d, 'w')).chain(shared.iter().map(|d| (d, 'r'))).collect();
+    found.sort();
+    found.dedup();
+    let mut args = Vec::new();
+    let mut kept = Vec::new();
+    for (dir, kind) in found {
+        match dir.to_str().filter(|_| can_cover(dir, root)) {
+            Some(d) => {
+                args.push(format!("{kind}{d}"));
+                if kind == 'r' {
+                    args.extend(submounts(dir).iter().filter_map(|m| Some(format!("s{}", m.to_str()?))));
+                }
+            }
+            None => kept.push(dir.clone()),
+        }
+    }
     let mut shown = Vec::new();
     for dir in hide {
         let real = match fs::canonicalize(dir) {
@@ -613,6 +1064,20 @@ struct ExecSpec<'a> {
     fsize_mb: u64,
     /// `cmd` runs strace, so `cpu_sec` is meant for its tracees and not for strace itself
     traced: bool,
+    /// `cmd` runs a submission: it gets `run_filter`
+    confine: bool,
+    /// `TMPDIR`, where `/tmp` cannot be counted on
+    tmp: Option<&'a Path>,
+}
+
+/// How a command ended.
+struct Ended {
+    code: Option<i32>,
+    signal: Option<i32>,
+    timed_out: bool,
+    wall_ms: f64,
+    /// CPU time of the command, without the tracer's own; None when it was not measured
+    cpu_ms: Option<u64>,
 }
 
 /// Lower the CPU limit of another process, as that process's user, which is all it takes; reaching
@@ -685,10 +1150,11 @@ fn can_limit_from_outside(user: Option<u32>) -> bool {
 
 impl Sandbox {
     /// `hide`: directories that sandboxed processes must not see (submissions, tests).
-    pub fn new(limits: Limits, allow_threads: bool, hide: &[PathBuf]) -> Result<Sandbox> {
-        let filter = allow_threads.then(untraced_filter);
-        if filter.is_some_and(|f| !can_filter(f)) {
-            bail!("無法安裝 seccomp 過濾器：--allow-threads 會讓子行程脫離追蹤，無法安全使用");
+    /// `runs`: submissions will be run, not only compiled.
+    pub fn new(limits: Limits, allow_threads: bool, hide: &[PathBuf], runs: bool) -> Result<Sandbox> {
+        let can_confine = can_filter(run_filter(allow_threads));
+        if runs && !can_confine {
+            bail!("無法安裝 seccomp 過濾器：受測程式可用不計入任何行程的記憶體拖垮主機，無法安全執行");
         }
         // SAFETY: geteuid has no preconditions and cannot fail.
         let is_root = unsafe { libc::geteuid() } == 0;
@@ -717,6 +1183,9 @@ impl Sandbox {
         let marker = root.join(MARKER_FILE);
         fs::write(&marker, MARKER_SRC)?;
         chmod(&marker, 0o644);
+        let dev_stage = root.join("dev");
+        fs::create_dir(&dev_stage)?;
+        let mount_ns_id = fs::read_link("/proc/self/ns/mnt").unwrap_or_default().into_os_string();
 
         let mut info = SandboxInfo { strace: which("strace"), valgrind: which("valgrind"), ..Default::default() };
         if !info.strace {
@@ -739,7 +1208,7 @@ impl Sandbox {
         } else {
             BLOCK_PROCESS.to_vec()
         };
-        blocked.extend(BLOCK_NETWORK.iter().chain(BLOCK_SYSTEM).chain(BLOCK_FS));
+        blocked.extend(BLOCK_NETWORK.iter().chain(BLOCK_SYSTEM).chain(BLOCK_FS).chain(BLOCK_SHARED));
         info.blocked = blocked.iter().map(|s| s.to_string()).collect();
         let mut sb = Sandbox {
             root,
@@ -748,7 +1217,12 @@ impl Sandbox {
             info,
             ns_prefix: Vec::new(),
             helper,
-            filter,
+            allow_threads,
+            can_confine,
+            private_dev: false,
+            dev_stage,
+            private_tmp: false,
+            mount_ns_id,
             marker,
             kill_on_exit,
             tracee_limit: false,
@@ -781,19 +1255,32 @@ impl Sandbox {
         if !self.info.privdrop {
             bases.push(&["unshare", "-r", "-n", "-i"]);
         }
-        let levels = [Isolation::Pid, Isolation::Mount, Isolation::Network];
-        let found = levels.iter().flat_map(|&l| bases.iter().map(move |&b| (l, b))).find(|&(level, base)| {
+        // (namespaces, private /dev): without the latter only when the former cannot be had with it
+        let levels = [
+            (Isolation::Pid, true),
+            (Isolation::Pid, false),
+            (Isolation::Mount, true),
+            (Isolation::Mount, false),
+            (Isolation::Network, false),
+        ];
+        let found = levels.iter().flat_map(|&l| bases.iter().map(move |&b| (l, b))).find(|&((level, dev), base)| {
             self.ns_prefix = level.prefix(base, &mounts);
             self.info.pid_ns = level == Isolation::Pid;
+            self.private_dev = dev;
             which("unshare") && self.works(false) && (!traces || self.works(true))
         });
-        let level = found.map(|f| f.0);
+        let level = found.map(|f| f.0 .0);
         if level.is_none() {
             self.ns_prefix.clear();
+            self.private_dev = false;
         }
         self.info.namespaces = level.is_some();
         self.info.mount_ns = matches!(level, Some(Isolation::Pid | Isolation::Mount));
         self.info.pid_ns = level == Some(Isolation::Pid);
+        self.private_tmp = self.info.mount_ns && !kept.iter().any(|d| d == Path::new("/tmp"));
+        if self.info.mount_ns && !self.private_dev {
+            self.info.notes.push("無法建立私有 /dev：提交可經由裝置節點傳遞資料".into());
+        }
         if !self.info.namespaces {
             self.info.notes.push("無法建立 network namespace：網路僅靠 syscall 攔截封鎖".into());
         }
@@ -831,8 +1318,10 @@ impl Sandbox {
             mem_mb: 512,
             fsize_mb: 16,
             traced: false,
+            confine: traced && self.can_confine,
+            tmp: None,
         };
-        let ok = matches!(self.exec(&spec), Ok((Some(0), _, false, _)));
+        let ok = matches!(self.exec(&spec), Ok(Ended { code: Some(0), timed_out: false, .. }));
         let _ = fs::remove_file(&trace);
         ok
     }
@@ -840,6 +1329,11 @@ impl Sandbox {
     /// Where the copy of this executable that the sandbox can run is.
     pub fn helper(&self) -> &Path {
         &self.helper
+    }
+
+    /// Whether every command gets a `/dev` of its own.
+    pub fn private_dev(&self) -> bool {
+        self.private_dev
     }
 
     fn make_dir(&self, tag: &str, mode: u32) -> Result<(PathBuf, usize)> {
@@ -872,12 +1366,19 @@ impl Sandbox {
         Ok(file)
     }
 
-    /// Run `s.cmd` inside the namespaces. Returns (exit code, signal, timed out, wall ms).
-    fn exec(&self, s: &ExecSpec) -> Result<(Option<i32>, Option<i32>, bool, f64)> {
+    /// Run `s.cmd` inside the namespaces.
+    fn exec(&self, s: &ExecSpec) -> Result<Ended> {
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
         let report = self.trace_dir.join(format!("status_{seq}"));
         let mut cmd: Vec<OsString> = self.ns_prefix.iter().map(OsString::from).collect();
         cmd.extend([self.helper.clone().into(), INIT_SUBCOMMAND.into(), report.clone().into()]);
+        let filter = match (s.confine, self.allow_threads) {
+            (false, _) => "-",
+            (true, false) => "single",
+            (true, true) => "threads",
+        };
+        let stage = if self.private_dev { self.dev_stage.clone().into() } else { OsString::from("-") };
+        cmd.extend([filter.into(), stage, self.mount_ns_id.clone()]);
         cmd.extend(s.cmd.iter().map(OsString::from));
         let mut c = Command::new(&cmd[0]);
         c.args(&cmd[1..])
@@ -887,6 +1388,7 @@ impl Sandbox {
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
             .env("HOME", s.cwd)
+            .envs(s.tmp.map(|t| ("TMPDIR", t)))
             .stdin(match s.stdin {
                 Some(p) => Stdio::from(self.input(p)?),
                 None => Stdio::null(),
@@ -900,7 +1402,6 @@ impl Sandbox {
         let from_outside = s.traced && self.tracee_limit;
         let cpu = if from_outside { s.cpu_sec.max(s.wall_sec.ceil() as u64 + 1) } else { s.cpu_sec };
         let (mem, fsz, nofile) = (s.mem_mb << 20, s.fsize_mb << 20, self.limits.nofile);
-        let filter = self.filter;
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             c.pre_exec(move || {
@@ -914,7 +1415,7 @@ impl Sandbox {
                 set(libc::RLIMIT_FSIZE, fsz, fsz);
                 set(libc::RLIMIT_NOFILE, nofile, nofile);
                 set(libc::RLIMIT_CORE, 0, 0);
-                filter.as_ref().map_or(Ok(()), |f| install_filter(f))
+                Ok(())
             });
         }
         let t0 = Instant::now();
@@ -953,14 +1454,15 @@ impl Sandbox {
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // `status` is that of the init helper or of unshare. A timeout ends everything with SIGKILL,
         // and whatever was still reported does not count
-        let ended = if timed_out {
-            (None, Some(libc::SIGKILL))
-        } else {
-            let reported = fs::read_to_string(&report).ok().and_then(|t| parse_report(&t));
-            reported.unwrap_or((status.code(), status.signal()))
-        };
+        let text = fs::read_to_string(&report).unwrap_or_default();
+        let mut lines = text.lines();
+        let reported = lines.next().and_then(parse_report);
+        let cpu = lines.next().and_then(parse_cpu);
+        let cpu_ms = cpu.map(|(own, children)| if s.traced { children } else { own + children });
+        let (code, signal) =
+            if timed_out { (None, Some(libc::SIGKILL)) } else { reported.unwrap_or((status.code(), status.signal())) };
         let _ = fs::remove_file(&report);
-        Ok((ended.0, ended.1, timed_out, wall_ms))
+        Ok(Ended { code, signal, timed_out, wall_ms, cpu_ms })
     }
 
     /// The user the tracees run as, when it is not our own.
@@ -990,7 +1492,15 @@ impl Sandbox {
 
     fn tool(&self, cmd: &[&str], cwd: &Path, wall_sec: f64, with_stderr: bool) -> (Option<i32>, Vec<u8>) {
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
-        let log = self.root.join(format!("tool_{seq}.log"));
+        let log = self.trace_dir.join(format!("tool_{seq}.log"));
+        let tmp = if self.private_tmp {
+            None
+        } else {
+            match self.scratch_dir("tmp") {
+                Ok((dir, _)) => Some(dir),
+                Err(e) => return (None, format!("[codesim] 無法建立暫存目錄：{e}").into_bytes()),
+            }
+        };
         let mut full = self.drop_priv();
         full.extend(cmd.iter().map(|s| s.to_string()));
         let spec = ExecSpec {
@@ -1004,13 +1514,18 @@ impl Sandbox {
             mem_mb: 4096,
             fsize_mb: 256,
             traced: false,
+            confine: false,
+            tmp: tmp.as_deref(),
         };
         let rc = match self.exec(&spec) {
-            Ok((code, _, false, _)) => code,
+            Ok(Ended { code, timed_out: false, .. }) => code,
             _ => None,
         };
         let out = fs::read(&log).unwrap_or_default();
         let _ = fs::remove_file(&log);
+        if let Some(dir) = &tmp {
+            remove_tree(dir);
+        }
         (rc, out)
     }
 
@@ -1102,7 +1617,7 @@ impl Sandbox {
                     log.push_str(&format!("\n[codesim] 無法取得編譯結果：{e}"));
                 }
             }
-            let _ = fs::remove_dir_all(out);
+            remove_tree(out);
             // the throw-away directories must not reach the report
             log = bare_names(&log.replace(&format!("{}/", out.display()), ""));
             log = log.replace(&format!("{}/", self.root.display()), "");
@@ -1136,7 +1651,12 @@ impl Sandbox {
 
     pub fn run(&self, build: &Build, lang: Lang, stdin: Option<&Path>, tag: &str) -> Result<RunResult> {
         let lim = &self.limits;
-        let (w, seq) = self.scratch_dir(&format!("run_{tag}"))?;
+        // the output files are next to the working directory, in a directory that only this run knows
+        // the name of: not even their sizes can be seen by another
+        let (holder, seq) = self.make_dir(&format!("run_{tag}"), 0o711)?;
+        let w = holder.join("w");
+        fs::create_dir(&w)?;
+        chmod(&w, 0o777);
         copy_program(&build.dir.join(&build.exe), &w.join(&build.exe))?;
         let prog: Vec<String> = if lang == Lang::Python {
             ["python3", "-I", "-B", "-S", "-c", PY_LAUNCH].map(String::from).to_vec()
@@ -1150,8 +1670,8 @@ impl Sandbox {
             None => self.drop_priv(),
         };
         cmd.extend(prog);
-        let out = self.root.join(format!("out_{seq}"));
-        let err = self.root.join(format!("err_{seq}"));
+        let out = holder.join(format!("out_{seq}"));
+        let err = holder.join(format!("err_{seq}"));
         let spec = ExecSpec {
             cmd: &cmd,
             cwd: &w,
@@ -1163,17 +1683,21 @@ impl Sandbox {
             mem_mb: lim.mem_mb + 64,
             fsize_mb: lim.fsize_mb,
             traced: trace.is_some(),
+            confine: true,
+            tmp: (!self.private_tmp).then_some(w.as_path()),
         };
-        let (code, sig, timed_out, wall_ms) = self.exec(&spec)?;
+        let Ended { mut code, mut signal, timed_out, wall_ms, cpu_ms } = self.exec(&spec)?;
+        // the program may have ignored, caught or blocked SIGXCPU, or raised its own soft limit
+        if !timed_out && cpu_ms.is_some_and(|c| c >= lim.cpu_sec * 1000) {
+            (code, signal) = (None, Some(libc::SIGXCPU));
+        }
         let mut stdout = Vec::new();
         File::open(&out)?.take(lim.out_cap as u64).read_to_end(&mut stdout)?;
         let errb = fs::read(&err).unwrap_or_default();
         let stderr_tail = String::from_utf8_lossy(&errb[errb.len().saturating_sub(1500)..]).into_owned();
-        for p in [&out, &err] {
-            let _ = fs::remove_file(p);
-        }
-        let _ = fs::remove_dir_all(&w);
-        Ok(RunResult { exit_code: code, signal: sig.map(signal_name), timed_out, wall_ms, stdout, stderr_tail, trace })
+        remove_tree(&holder);
+        let signal = signal.map(signal_name);
+        Ok(RunResult { exit_code: code, signal, timed_out, wall_ms, stdout, stderr_tail, trace })
     }
 
     /// Run once under valgrind/callgrind — still inside the namespaces, as nobody, with the
@@ -1191,9 +1715,9 @@ impl Sandbox {
         create_private(&cg)?;
         chmod(&cg, 0o622);
         let trace = self.trace_dir.join(format!("prof_{}_{seq}.trace", safe(tag)));
-        // valgrind unlinks its own temp files, so the filesystem group is not intercepted here
+        // valgrind unlinks its own temp files, so that one call is not intercepted here
         let blocked: Vec<String> =
-            self.info.blocked.iter().filter(|b| !BLOCK_FS.contains(&b.as_str())).cloned().collect();
+            self.info.blocked.iter().filter(|b| !["unlink", "unlinkat"].contains(&b.as_str())).cloned().collect();
         let mut cmd = self.strace_prefix(&trace, &blocked, exec_from);
         cmd.push("valgrind".into());
         cmd.extend(VALGRIND_OPTS.iter().map(|s| s.to_string()));
@@ -1208,21 +1732,23 @@ impl Sandbox {
             stderr: None,
             wall_sec: self.limits.wall_sec * 15.0,
             cpu_sec: self.limits.cpu_sec * 15,
-            mem_mb: 8192,
+            mem_mb: self.limits.mem_mb + 64 + VALGRIND_MEM_MB,
             fsize_mb: self.limits.fsize_mb,
             traced: true,
+            confine: true,
+            tmp: (!self.private_tmp).then_some(w.as_path()),
         };
-        let (_, signal, timed_out, _) = self.exec(&spec)?;
+        let Ended { signal, timed_out, .. } = self.exec(&spec)?;
         // killed before valgrind could write its result: whatever is there is not from valgrind
         let killed = timed_out || matches!(signal, Some(libc::SIGKILL | libc::SIGXCPU));
         let data = if killed { Ok(Vec::new()) } else { read_untrusted(&cg, self.limits.fsize_mb << 20) };
-        let out = self.root.join(format!("cg_{}_{seq}.out", safe(tag)));
+        let out = self.trace_dir.join(format!("cg_{}_{seq}.out", safe(tag)));
         let ok = match data {
             Ok(d) => create_private(&out).and_then(|mut f| f.write_all(&d)).is_ok(),
             Err(_) => false,
         };
-        let _ = fs::remove_dir_all(&w);
-        let _ = fs::remove_dir_all(&cg_dir);
+        remove_tree(&w);
+        remove_tree(&cg_dir);
         let _ = fs::remove_file(&trace);
         Ok(ok.then_some(out))
     }
@@ -1241,7 +1767,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        remove_tree(&self.root);
     }
 }
 
@@ -1279,6 +1805,31 @@ mod tests {
         assert_eq!(fs::metadata(d.join("out")).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(create_private(&d.join("out")).is_err(), "never reuses a file");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tree_is_removed_without_following_links_out_of_it() {
+        let outside = dir("outside");
+        fs::write(outside.join("keep"), "x").unwrap();
+        let tree = dir("tree");
+        fs::create_dir_all(tree.join(["d"; 1000].join("/"))).unwrap();
+        fs::create_dir_all(tree.join("a/locked/inner")).unwrap();
+        // the names the removal gives what it moves up may be taken
+        fs::write(tree.join("codesim_1"), "x").unwrap();
+        fs::create_dir(tree.join("codesim_2")).unwrap();
+        for link in ["link", "a/link", "a/locked/inner/link"] {
+            std::os::unix::fs::symlink(&outside, tree.join(link)).unwrap();
+        }
+        chmod(&tree.join("a/locked"), 0);
+        remove_tree(&tree);
+        assert!(!tree.exists());
+        assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "x");
+        // nor is a link given as the tree itself
+        std::os::unix::fs::symlink(&outside, &tree).unwrap();
+        remove_tree(&tree);
+        assert!(outside.join("keep").exists());
+        fs::remove_file(&tree).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]
@@ -1335,6 +1886,21 @@ mod tests {
         assert_eq!(parse_report("exit 139"), Some((Some(139), None)));
         assert_eq!(parse_report("signal 11"), Some((None, Some(11))));
         assert_eq!(parse_report("signal"), None);
+    }
+
+    #[test]
+    fn cpu_times_are_read_past_any_command_name() {
+        let stat = "42 (a) b) Z 1 2 3 4 5 6 7 8 9 10 150 30 7 3 20 0 1 0";
+        assert_eq!(parse_stat(stat, 100), Some((1800, 100)));
+        assert_eq!(parse_stat("42 (x) Z 1", 100), None);
+        assert_eq!(parse_cpu("cpu 12 1300"), Some((12, 1300)));
+        assert_eq!(parse_cpu("cpu 12"), None);
+    }
+
+    #[test]
+    fn mount_points_are_unescaped() {
+        assert_eq!(unescape(r"/mnt/a\040b"), Path::new("/mnt/a b"));
+        assert_eq!(unescape(r"/mnt/a\"), Path::new(r"/mnt/a\"));
     }
 
     #[test]

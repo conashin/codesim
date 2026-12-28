@@ -55,6 +55,8 @@ pub struct Options {
     pub rules: Option<PathBuf>,
     pub limits: Limits,
     pub jobs: usize,
+    /// how many untrusted programs may run at the same time
+    pub run_jobs: usize,
     pub mutate: usize,
     pub valgrind: bool,
     pub lint: bool,
@@ -109,6 +111,10 @@ pub struct SubResult {
     pub ast: Option<AstFeatures>,
     pub ast_errors: Vec<String>,
     pub pdg: Option<PdgFeatures>,
+    /// `ast` and `pdg` come from a tree that libclang could not complete
+    pub partial: bool,
+    /// why a metric of this submission is missing; repeated on every pair it is part of
+    pub notes: Vec<String>,
     /// None when lint did not run for this submission
     pub diags: Option<Vec<Diag>>,
     pub opcode_count: Option<usize>,
@@ -319,12 +325,35 @@ struct Dynamic {
     profile_test: Option<String>,
 }
 
+/// An empty program per language, built before anything else: when even that fails, the toolchain or
+/// the temporary directory is broken, and every submission would be reported as not compiling.
+fn build_baselines(sb: &Sandbox, subs: &[Submission], static_only: bool) -> Result<HashMap<Lang, Build>> {
+    let mut baselines = HashMap::new();
+    for lang in subs.iter().map(|s| s.lang).collect::<std::collections::BTreeSet<_>>() {
+        // for Python only the syntax is checked at this stage, and only running needs the interpreter
+        if lang == Lang::Python && static_only {
+            continue;
+        }
+        let b = sb.build_baseline(lang)?;
+        let tool = match lang {
+            Lang::Cpp => "g++",
+            Lang::C => "gcc",
+            Lang::Python => "python3",
+        };
+        ensure!(b.ok, "{tool} 連空白程式都無法編譯：請檢查工具鏈與暫存目錄\n{}", b.log);
+        baselines.insert(lang, b);
+    }
+    Ok(baselines)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_dynamic(
     sb: &Sandbox,
     pool: &rayon::ThreadPool,
     opts: &Options,
     subs: &[Submission],
     built: &[Built],
+    baseline_builds: &HashMap<Lang, Build>,
     tests: &[TestCase],
     log: &dyn Fn(String),
 ) -> Result<Dynamic> {
@@ -341,16 +370,13 @@ fn run_dynamic(
     }
 
     let mut baselines: HashMap<Lang, Vec<String>> = HashMap::new();
-    for lang in subs.iter().map(|s| s.lang).collect::<std::collections::BTreeSet<_>>() {
-        let b = sb.build_baseline(lang)?;
-        let toks = if b.ok {
-            let r = sb.run(&b, lang, None, &format!("baseline_{}", lang.name()))?;
-            trace::tokens_of(&trace::parse_trace(r.trace.as_deref()))
-        } else {
-            Vec::new()
-        };
-        baselines.insert(lang, toks);
+    for (&lang, b) in baseline_builds {
+        let r = sb.run(b, lang, None, &format!("baseline_{}", lang.name()))?;
+        baselines.insert(lang, trace::tokens_of(&trace::parse_trace(r.trace.as_deref())));
     }
+    // untrusted programs take turns unless asked otherwise: not everything two of them could meet on
+    // can be taken away
+    let run_pool = rayon::ThreadPoolBuilder::new().num_threads(sb.info.run_jobs).build()?;
 
     let cases: Vec<(&TestCase, bool)> =
         tests.iter().map(|t| (t, false)).chain(mutants.iter().map(|t| (t, true))).collect();
@@ -358,17 +384,31 @@ fn run_dynamic(
         .filter(|&i| built[i].build.ok)
         .flat_map(|i| cases.iter().map(move |&(t, m)| (i, t, m)))
         .collect();
+    if sb.info.run_jobs == 1 {
+        // said before they start: this is where the time of a large class goes
+        log(format!(
+            "      執行受測程式 {} 次，一次一個（要加快可用 --run-jobs，但同時執行的提交之間可能傳遞資料）",
+            jobs.len()
+        ));
+    }
     // par_iter keeps the input order, so runs stay sorted by (submission, test)
-    let outcomes = pool.install(|| {
+    let ran = run_pool.install(|| {
         jobs.par_iter()
             .map(|&(i, t, m)| {
                 let tag = format!("{}_{}", subs[i].name, t.name);
                 let res = sb.run(&built[i].build, subs[i].lang, t.input.as_deref(), &tag)?;
-                let tr = trace::parse_trace(res.trace.as_deref());
-                Ok((i, t, m, res, tr))
+                Ok((i, t, m, res))
             })
             .collect::<Result<Vec<_>>>()
     })?;
+    let outcomes: Vec<_> = pool.install(|| {
+        ran.into_par_iter()
+            .map(|(i, t, m, res)| {
+                let tr = trace::parse_trace(res.trace.as_deref());
+                (i, t, m, res, tr)
+            })
+            .collect()
+    });
 
     let mut behaviour: Vec<BehaviourProfile> =
         built.iter().map(|b| BehaviourProfile { ok: b.build.ok, ..Default::default() }).collect();
@@ -439,7 +479,7 @@ fn run_dynamic(
         let largest = tests.iter().filter(|t| t.input.is_some()).max_by_key(size).or_else(|| tests.first());
         if let Some(t) = largest {
             profile_test = Some(t.name.clone());
-            let profiles = pool.install(|| {
+            let profiles = run_pool.install(|| {
                 (0..subs.len())
                     .into_par_iter()
                     .filter(|&i| built[i].build.ok)
@@ -474,18 +514,27 @@ fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<Pai
                 ("text", s.text),
                 ("token_ngram", s.token_ngram),
                 ("winnow", s.winnow),
-                ("gst", s.gst),
                 ("feature", s.feature),
             ]);
-            if let (Some(x), Some(y)) = (&a.ast, &b.ast) {
-                stat.insert("ast_path", weighted_jaccard(&x.paths, &y.paths));
-                stat.insert("ast_subtree", weighted_jaccard(&x.subtrees, &y.subtrees));
-            }
-            if let (Some(x), Some(y)) = (&a.pdg, &b.pdg) {
-                stat.insert("pdg", weighted_jaccard(&x.edges, &y.edges));
+            if let Some(v) = s.gst {
+                stat.insert("gst", v);
             }
             if let Some(v) = asm_similarity(a.opcode_grams.as_ref(), b.opcode_grams.as_ref()) {
                 stat.insert("asm", v);
+            }
+            let mut tree = BTreeMap::new();
+            if let (Some(x), Some(y)) = (&a.ast, &b.ast) {
+                tree.insert("ast_path", weighted_jaccard(&x.paths, &y.paths));
+                tree.insert("ast_subtree", weighted_jaccard(&x.subtrees, &y.subtrees));
+            }
+            if let (Some(x), Some(y)) = (&a.pdg, &b.pdg) {
+                tree.insert("pdg", weighted_jaccard(&x.edges, &y.edges));
+            }
+            // part of a tree may be missing, so what it does not share proves nothing; what it does
+            // share is still there, and one unreadable line must not take it away
+            let with: BTreeMap<_, _> = stat.iter().chain(&tree).map(|(k, v)| (*k, *v)).collect();
+            if !(a.partial || b.partial) || weighted_score(&with, STATIC_W) > weighted_score(&stat, STATIC_W) {
+                stat = with;
             }
             let d = trace::dynamic_similarity(&a.behaviour, &b.behaviour, tests, mutants);
             let mut rare_literals: Vec<String> = a
@@ -508,6 +557,12 @@ fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<Pai
             }
             if !(a.build_ok && b.build_ok) {
                 notes.push("至少一方編譯失敗，無行為分數".into());
+            }
+            if s.gst.is_none() {
+                notes.push("GST 超過運算上限：本組不計 GST，相符區段可能不完整".into());
+            }
+            for side in [a, b] {
+                notes.extend(side.notes.iter().map(|n| format!("{}: {n}", side.sub.name)));
             }
             pairs.push(PairResult {
                 a: a.sub.name.clone(),
@@ -560,9 +615,18 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     log(format!("[1/6] {} 份提交、{} 組測資、{} 條規則", subs.len(), tests.len(), rules.len()));
 
     let hide: Vec<PathBuf> = [Some(&opts.submissions), opts.tests.as_ref()].into_iter().flatten().cloned().collect();
-    let mut sb = Sandbox::new(opts.limits.clone(), opts.allow_threads, &hide)?;
+    let mut sb = Sandbox::new(opts.limits.clone(), opts.allow_threads, &hide, !opts.static_only)?;
     // without a PID namespace, submissions handled at the same time could reach each other
     sb.info.jobs = if sb.info.pid_ns { opts.jobs.max(1) } else { 1 };
+    // with threads, futexes cannot be filtered; without strace, locks and notifications cannot be
+    let side_by_side = sb.info.strace && sb.info.pid_ns && sb.private_dev() && !opts.allow_threads;
+    let wanted = opts.run_jobs.clamp(1, sb.info.jobs);
+    sb.info.run_jobs = if side_by_side { wanted } else { 1 };
+    if sb.info.run_jobs > 1 {
+        sb.info.notes.push("--run-jobs 大於 1：同時執行的提交仍可經共用分頁、使用者與系統層級的計數傳遞資料".into());
+    } else if opts.run_jobs > 1 {
+        sb.info.notes.push("受測程式仍逐一執行：--run-jobs 需要 strace 與完整隔離，且不能搭配 --allow-threads".into());
+    }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(sb.info.jobs).build()?;
     log(format!(
         "[2/6] 沙箱: strace={} namespace={} PID 隔離={} 降權={}",
@@ -578,6 +642,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
          請改以 root 執行；若確定所有提交都可信任，加上 --allow-unprivileged"
     );
 
+    let baselines = build_baselines(&sb, &subs, opts.static_only)?;
     let built = pool.install(|| subs.par_iter().map(|s| build_one(&sb, s)).collect::<Result<Vec<_>>>())?;
     let n_ok = built.iter().filter(|b| b.build.ok).count();
     log(format!("[3/6] 編譯: {n_ok}/{} 成功", subs.len()));
@@ -604,6 +669,13 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         }
     }
     log(format!("[4/6] lint 與 AST: 解析 {} 份", trees.iter().filter(|t| t.is_ok()).count()));
+    // g++ built it but libclang did not read all of it: such a tree can neither clear a rule nor be
+    // compared. A build that fails is judged on whatever could be parsed, with a note.
+    let partial: Vec<bool> =
+        trees.iter().zip(&built).map(|(t, b)| b.build.ok && t.as_ref().is_ok_and(|t| t.incomplete)).collect();
+    for (s, _) in subs.iter().zip(&partial).filter(|p| *p.1) {
+        log(format!("      注意：libclang 無法完整解析 {}，AST 與 PDG 相似度只在會提高分數時計入", s.name));
+    }
 
     let dynamic = if opts.static_only {
         log("[5/6] --static-only：不執行受測程式".into());
@@ -615,7 +687,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             profile_test: None,
         }
     } else {
-        let d = run_dynamic(&sb, &pool, opts, &subs, &built, &tests, log)?;
+        let d = run_dynamic(&sb, &pool, opts, &subs, &built, &baselines, &tests, log)?;
         let blocked: usize = d.runs.iter().map(|r| r.blocked.len()).sum();
         log(format!("[5/6] 沙箱執行 {} 次，攔截 {blocked} 次危險 syscall", d.runs.len()));
         d
@@ -624,13 +696,21 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     let mut rule_results = Vec::new();
     for (i, s) in subs.iter().enumerate() {
         let files: Vec<PathBuf> = s.headers.iter().chain(&s.sources).cloned().collect();
+        let why: Vec<&str> = built[i]
+            .ast_input
+            .as_ref()
+            .and_then(|a| a.unverified.as_deref())
+            .into_iter()
+            .chain(partial[i].then_some("AST 不完整：libclang 無法完整解析 g++ 接受的程式"))
+            .collect();
+        let why = (!why.is_empty()).then(|| why.join("；"));
         let input = StaticInput {
             sub: &s.name,
             lang: s.lang,
             files: &files,
             tree: trees[i].as_ref().ok(),
             ast_unavailable: trees[i].as_ref().err().map_or("", String::as_str),
-            ast_unverified: built[i].ast_input.as_ref().and_then(|a| a.unverified.as_deref()),
+            ast_unverified: why.as_deref(),
             diags: diags[i].as_deref(),
         };
         rule_results.extend(check_static(&input, &rules)?);
@@ -644,11 +724,23 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         .zip(trees)
         .zip(diags)
         .zip(dynamic.behaviour)
-        .map(|((((sub, built), tree), diags), behaviour)| {
+        .zip(partial)
+        .map(|(((((sub, built), tree), diags), behaviour), partial)| {
             let profile = build_profile(sub.lang, &sub.read_all(), &features);
+            let mut notes = Vec::new();
+            // a parser that crashed or gave up leaves nothing to compare, which the pairs say
+            if partial {
+                notes.push("AST 不完整：AST 與 PDG 只在會提高分數時計入".to_string());
+            } else if libclang.is_ok() && sub.lang != Lang::Python && built.build.ok && tree.is_err() {
+                notes.push("AST 無法解析：不計 AST 與 PDG".to_string());
+            }
             let tree = tree.ok();
             let ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
-            let pdg = tree.as_ref().map(pdg::features).filter(|f| f.n_nodes > 0);
+            let pdg = tree.as_ref().map(pdg::features);
+            if pdg.as_ref().is_some_and(|f| f.over_budget) {
+                notes.push("PDG 超過運算上限：不計 PDG".into());
+            }
+            let pdg = pdg.filter(|f| f.n_nodes > 0 && !f.over_budget);
             SubResult {
                 build_ok: built.build.ok,
                 build_log: built.build.log,
@@ -659,6 +751,8 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
                 profile,
                 ast,
                 pdg,
+                partial,
+                notes,
                 diags,
                 behaviour,
             }

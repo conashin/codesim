@@ -19,6 +19,10 @@ impl Lang {
         }
     }
     fn from_ext(ext: &str) -> Option<Lang> {
+        // the one case that matters: GCC compiles `.C` as C++
+        if ext == "C" {
+            return Some(Lang::Cpp);
+        }
         match ext.to_ascii_lowercase().as_str() {
             "cpp" | "cc" | "cxx" | "c++" => Some(Lang::Cpp),
             "c" => Some(Lang::C),
@@ -147,6 +151,14 @@ pub fn normalize_output(b: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_mean_what_they_mean_to_gcc() {
+        assert_eq!(Lang::from_ext("C"), Some(Lang::Cpp));
+        assert_eq!(Lang::from_ext("c"), Some(Lang::C));
+        assert_eq!(Lang::from_ext("CPP"), Some(Lang::Cpp));
+        assert_eq!(Lang::from_ext("Py"), Some(Lang::Python));
+    }
 
     #[test]
     fn normalize() {

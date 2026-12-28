@@ -16,7 +16,7 @@ sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils util
 
 | 工具 | 用途 | 沒有時 |
 |---|---|---|
-| `g++` / `gcc` | 編譯提交 | 無法使用 |
+| `g++` / `gcc` | 編譯提交 | 停止並回報錯誤 |
 | `strace` | 攔截與記錄系統呼叫 | **不攔截系統呼叫**，行為比對只剩輸出結果。請務必安裝 |
 | `unshare`（util-linux） | 切斷網路、隔離行程與暫存目錄 | 網路只靠系統呼叫攔截；提交之間隔離較弱，改為逐一處理 |
 | `setpriv`（util-linux） | 降權成 `nobody` | 視為無法降權，預設拒絕執行 |
@@ -24,7 +24,9 @@ sudo apt-get update && sudo apt-get install -y g++ strace valgrind binutils util
 | `objdump`（binutils） | 比對 `-O2` 機器碼 | 缺機器碼指標 |
 | `libclang` | AST 規則、AST 與 PDG 相似度 | AST 規則顯示「無法分析」 |
 | `clang-tidy`、`cppcheck` | lint | 只剩 `g++ -Wall -Wextra` 的警告 |
-| `python3` | 執行 `.py` 提交 | `.py` 提交無法執行 |
+| `python3` | 執行 `.py` 提交 | 有 `.py` 提交時停止並回報錯誤（`--static-only` 除外） |
+
+執行受測程式另需核心支援 seccomp 過濾器，沒有時停止並回報錯誤（`--static-only` 除外）。
 
 libclang 不在預設路徑時，以 `LIBCLANG_PATH` 指定所在目錄。
 
@@ -79,14 +81,15 @@ chmod -R go-rwx submissions tests
 | `--rules FILE` | 內建規則 | 規則 JSON |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
-| `--jobs N` | CPU 數 | 平行執行數；無法建立 PID namespace 時固定為 1 |
-| `--cpu 秒`、`--wall 秒` | 2、6 | 每次執行的 CPU / 實際時間上限 |
-| `--mem MB` | 512 | 記憶體上限 |
+| `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |
+| `--run-jobs N` | 1 | 同時執行的受測程式數，不超過 `--jobs`。大於 1 較快，但提交之間仍有通道（見下文）；`--allow-threads`、沒有 `strace` 或隔離不完整時固定為 1 |
+| `--cpu 秒`、`--wall 秒` | 2、6 | 每次執行的 CPU / 實際時間上限；CPU 以實際用量判定，忽略或攔下 `SIGXCPU` 也算超時 |
+| `--mem MB` | 512 | 記憶體上限（每個行程的位址空間） |
 | `--mutate N` | 3 | 用前 N 組測資產生變異測資，0 為關閉 |
 | `--no-valgrind` | | 不做 callgrind 剖析（作業多時較快） |
 | `--no-lint` | | 不執行 lint |
 | `--static-only` | | 只編譯與靜態分析，不執行受測程式 |
-| `--allow-threads` | | 放行 `clone`（多執行緒作業才需要；也會放行行程複製，`CLONE_UNTRACED` 除外） |
+| `--allow-threads` | | 放行 `clone`（多執行緒作業才需要；也會放行行程複製，`CLONE_UNTRACED` 除外）。受測程式固定逐一執行 |
 
 ## 規則檔
 
@@ -148,7 +151,7 @@ chmod -R go-rwx submissions tests
 | 相似度矩陣 | 兩兩綜合分數 |
 | 規則總覽、規則違規明細 | 每人各規則結果與出處 |
 | Lint | 各診斷代號次數與明細 |
-| 沙箱攔截、執行紀錄 | 被擋下的系統呼叫；每次執行的結果 |
+| 沙箱攔截、執行紀錄 | 被擋下的系統呼叫（同類參數過多時合併）；每次執行的結果 |
 | Syscall直方圖、API呼叫、靜態特徵 | 原始量測值 |
 | 比對區段 | 相符的行號範圍 |
 | 設定 | 權重與門檻（可修改），以及本次的沙箱狀態 |
@@ -180,13 +183,25 @@ chmod -R go-rwx submissions tests
 
 無法建立 namespace 的環境（例如容器沒有 `CAP_SYS_ADMIN`）仍可執行，但提交之間的隔離較弱：啟動訊息與「設定」工作表的「注意」會列出缺了什麼。
 
+**提交之間**：受測程式預設一次只執行一個（編譯與 lint 仍平行），人數多時明顯比同時執行慢。有 mount namespace 時，`/dev` 只有 `null`、`zero`、`full`、`random`、`urandom` 與私有的 `shm`，且不記錄檔案存取時間。`/tmp`、`/run`、`/var` 等處任何人可寫的目錄換成拋棄式目錄；根目錄第一層與 `/srv`、`/opt`、`/home`、`/usr/local`、`/mnt`、`/media` 往下三層內任何人可寫的目錄改為唯讀（內容仍看得到）。
+
+**受測程式不能用的功能**（回傳 `EPERM`，多數列在「沙箱攔截」）：`memfd`、`MAP_SHARED` 對映（唯讀的檔案對映自動改為私有對映，照常可用；Python `mmap` 模組的預設模式可寫，仍被拒絕）、`vmsplice` / `splice`、訊息佇列與號誌、檔案鎖（含 `sqlite3` 的檔案資料庫）、`inotify` / `fanotify`、修改檔案時間、虛擬終端機；沒有 `--allow-threads` 時另含非 private 的 futex。`fcntl` 只放行複製描述子、讀寫描述子與檔案狀態旗標、查詢 pipe 大小。`sendfile` 回傳 `ENOSYS`。
+
+**記憶體用量**：每個執行中的提交最多佔 `--mem` + 64 MB 的位址空間（剖析時 `--mem` + 512 MB），每個拋棄式可寫目錄另可放 32 MB、4096 個檔案。記憶體不足時，核心會優先終止受測程式而非 codesim（沒有 `CAP_SYS_RESOURCE` 時提交可取消這項偏好）。
+
 已知限制：
 
-- 用 `##` / `#` 搭配系統標頭巨集，仍可讓部分程式碼避開 AST 規則與 AST / PDG 比對；含 `#line` 的提交，AST 規則只回報「違規」或「無法分析」。
-- 沒有 PID namespace 時，提交看得到主機上的行程；沒有 mount namespace 時，可寫目錄可在各次執行間傳遞資料。
+- 用 `##` / `#` 搭配系統標頭巨集，仍可讓部分程式碼避開 AST 規則與 AST / PDG 比對；含 `#line` 的提交，AST 規則只回報「違規」或「無法分析」（`require` 規則的違規需人工確認）。
+- 沒有 PID namespace 時，提交看得到主機上的行程；沒有 mount namespace 時，可寫目錄、`/dev` 與檔案存取時間可在各次執行間傳遞資料。
+- `--run-jobs` 大於 1 時，同時執行的提交仍可經系統與使用者層級的計數（`/proc`、`statfs`、訊號佇列等）和共用分頁傳遞資料。
+- 逐一執行下，核心快取（page cache、dentry cache 等）的狀態仍可能讓先後兩次執行傳遞少量資料；主機上任何人可寫的**檔案**（目錄以外），以及上述範圍以外的可寫目錄，也不會被取代。
+- `--allow-threads` 或沒有 `strace` 時可以複製行程：記憶體上限是逐行程計算，行程與執行緒數沒有上限；沒有被 `wait` 回收的子行程，CPU 時間不計入。
+- 執行目錄在磁碟上，單檔上限 64 MB，但檔案數量不限。
+- 每次執行的系統呼叫紀錄在整次批改期間留在 codesim 的記憶體中，沒有總量上限：大量發出系統呼叫的提交會讓 codesim 多用許多記憶體，容器記憶體很小時可能被終止。
 - callgrind 與受測程式在同一個行程，提交仍可能干擾**自己的**函式庫呼叫與指令數量測。
 - 追蹤系統呼叫本身會耗時，系統呼叫極多的程式（預設上限下約十幾萬次）仍可能超時。
-- 無法取得 AST 時（解析失敗、沒有任何函式定義），相關指標缺項，不計入加權。
+- 無法取得 AST 時（解析失敗、沒有任何函式定義），相關指標缺項，不計入加權。libclang 只能解析一部分時，AST 與 PDG 相似度只在會提高該組分數時計入，沒讀到的部分可能讓分數偏高或偏低，請依配對備註人工確認。
+- 很長且高度重複或刻意構造的提交，GST 或 PDG 超過運算上限時該指標缺項，配對備註會註明。
 
 `report.xlsx` 與 JSON 摘要含有學生的程式碼片段與執行訊息，屬個人資料：請限制存取，不要提交到版本庫。
 

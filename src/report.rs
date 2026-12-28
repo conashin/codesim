@@ -1,12 +1,15 @@
 //! Excel report. Raw measurements are values; every score and verdict is a live formula driven by
 //! the weights and thresholds on the '設定' sheet, with the value computed in Rust as cached result.
 //! Text that comes from submissions or rule files is only ever written with `write_string`.
-use crate::engine::{Analysis, PairResult, Verdict, DYN_W, STATIC_W, T_HIGH, T_MID, T_SW_HIGH, T_SW_REVIEW, T_Z};
+use crate::engine::{
+    Analysis, PairResult, RunRecord, Verdict, DYN_W, STATIC_W, T_HIGH, T_MID, T_SW_HIGH, T_SW_REVIEW, T_Z,
+};
 use crate::engine::{W_DYNAMIC, W_STATIC};
 use crate::lang::Lang;
 use crate::methods::{METHODS, OBFUSCATION, OBFUSCATION_COLS};
 use crate::profile::short_api;
 use crate::sandbox::{CPP_STD, C_STD, LINK_UNIFORM};
+use crate::util::fnv;
 use anyhow::{Context, Result};
 use regex::Regex;
 use rust_xlsxwriter::utility::column_number_to_name as col_name;
@@ -15,7 +18,7 @@ use rust_xlsxwriter::{
     ConditionalFormatCellRule, ConditionalFormatFormula, ConditionalFormatType, Format, FormatAlign, FormatBorder,
     Formula, Note, Workbook, Worksheet,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const S_PAIRS: &str = "配對明細";
@@ -390,6 +393,7 @@ fn settings_sheet(wb: &mut Workbook, a: &Analysis) -> Result<()> {
                 + &yes(sb.pid_ns, "；每次編譯與執行各有獨立的 PID namespace 與 /proc", ""),
         ),
         ("平行執行數", sb.jobs.to_string()),
+        ("同時執行的受測程式數", sb.run_jobs.to_string()),
         ("降權", yes(sb.privdrop, "受測程式以 nobody 身分執行，追蹤檔放在其無法存取的目錄", "未降權")),
         (
             "Syscall 攔截",
@@ -794,37 +798,111 @@ fn lint_sheet(wb: &mut Workbook, a: &Analysis) -> Result<()> {
     Ok(())
 }
 
+/// Argument variants listed per submission and syscall; the rest share one row.
+const SANDBOX_VARIANTS: usize = 50;
+/// Rows the sandbox sheet may hold. A worksheet ends at 1,048,576.
+const SANDBOX_MAX_ROWS: usize = 1_000_000;
+
+struct BlockedRow<'a> {
+    sub: &'a str,
+    name: &'a str,
+    args: String,
+    action: &'static str,
+    count: usize,
+    tests: String,
+}
+
+/// What one submission did with one syscall.
+#[derive(Default)]
+struct Variants<'a> {
+    /// the first `SANDBOX_VARIANTS` arguments in sort order -> the test of every call
+    listed: BTreeMap<String, Vec<&'a str>>,
+    /// hashes of the other arguments, their calls and tests
+    unlisted: HashSet<u64>,
+    unlisted_calls: usize,
+    unlisted_tests: BTreeSet<&'a str>,
+}
+
+impl<'a> Variants<'a> {
+    fn add(&mut self, args: String, test: &'a str) {
+        if let Some(tests) = self.listed.get_mut(&args) {
+            tests.push(test);
+            return;
+        }
+        self.listed.insert(args, vec![test]);
+        if self.listed.len() > SANDBOX_VARIANTS {
+            // what drops out here is larger than everything kept, so it cannot come back
+            if let Some((args, tests)) = self.listed.pop_last() {
+                self.unlisted.insert(fnv([&args]));
+                self.unlisted_calls += tests.len();
+                self.unlisted_tests.extend(tests);
+            }
+        }
+    }
+}
+
+fn join_first<'a>(tests: impl IntoIterator<Item = &'a str>) -> String {
+    tests.into_iter().take(6).collect::<Vec<_>>().join(", ")
+}
+
+/// Rows of the sandbox sheet. A program chooses the arguments of its calls, so the number of
+/// distinct ones must not decide the number of rows: a sheet that overflows loses the whole report.
+fn blocked_rows(runs: &[RunRecord], max_rows: usize) -> Vec<BlockedRow<'_>> {
+    let hex = Regex::new("0x[0-9a-f]+").expect("constant pattern");
+    let short = |s: &str| s.chars().take(90).collect::<String>();
+    let mut agg: BTreeMap<(&str, &str, &str), Variants> = BTreeMap::new();
+    for run in runs {
+        for ev in &run.blocked {
+            let args = hex.replace_all(&short(&ev.args), "0x…").into_owned();
+            let key = (run.sub.as_str(), ev.name.as_str(), "已攔截 (EPERM/EACCES)");
+            agg.entry(key).or_default().add(args, &run.test);
+        }
+        for path in &run.file_writes {
+            let key = (run.sub.as_str(), "openat (寫入)", "已隔離 (tmpfs / 暫存目錄)");
+            agg.entry(key).or_default().add(short(path), &run.test);
+        }
+    }
+    let mut rows = Vec::new();
+    for ((sub, name, action), v) in agg {
+        for (args, tests) in v.listed {
+            rows.push(BlockedRow { sub, name, args, action, count: tests.len(), tests: join_first(tests) });
+        }
+        if v.unlisted_calls > 0 {
+            let args = format!("（另有 {} 種參數、共 {} 次未列出）", v.unlisted.len(), v.unlisted_calls);
+            let tests = join_first(v.unlisted_tests);
+            rows.push(BlockedRow { sub, name, args, action, count: v.unlisted_calls, tests });
+        }
+    }
+    if rows.len() > max_rows {
+        let dropped = rows.len() - (max_rows - 1);
+        rows.truncate(max_rows - 1);
+        let args = format!("（超過列數上限，另有 {dropped} 列未列出）");
+        rows.push(BlockedRow { sub: "", name: "", args, action: "", count: 0, tests: String::new() });
+    }
+    rows
+}
+
 fn sandbox_sheet(wb: &mut Workbook, a: &Analysis) -> Result<()> {
     let ws = new_sheet(wb, "沙箱攔截")?;
     title(
         ws,
         "沙箱攔截紀錄",
-        "『已攔截』= syscall 被 strace fault injection 改成回傳 EPERM/EACCES，沒有真的進入核心；\
-         『已隔離』= 開檔寫入被導向拋棄式 tmpfs 或受測程式自己的暫存目錄，執行後即丟棄。",
+        &format!(
+            "『已攔截』= syscall 被 strace fault injection 改成回傳 EPERM/EACCES，沒有真的進入核心；\
+             『已隔離』= 開檔寫入被導向拋棄式 tmpfs 或受測程式自己的暫存目錄，執行後即丟棄。\
+             同一提交的同一種 syscall 最多列 {SANDBOX_VARIANTS} 種參數，其餘合併成一列。"
+        ),
     )?;
     headers(ws, 3, &["提交", "syscall", "參數 (節錄)", "處置", "發生的測資數", "測資 (節錄)"], 22.0)?;
-    let hex = Regex::new("0x[0-9a-f]+")?;
-    let short = |s: &str| s.chars().take(90).collect::<String>();
-    let mut agg: BTreeMap<(&str, &str, String, &str), Vec<&str>> = BTreeMap::new();
-    for run in &a.runs {
-        for ev in &run.blocked {
-            let args = hex.replace_all(&short(&ev.args), "0x…").into_owned();
-            let key = (run.sub.as_str(), ev.name.as_str(), args, "已攔截 (EPERM/EACCES)");
-            agg.entry(key).or_default().push(&run.test);
-        }
-        for path in &run.file_writes {
-            let key = (run.sub.as_str(), "openat (寫入)", short(path), "已隔離 (tmpfs / 暫存目錄)");
-            agg.entry(key).or_default().push(&run.test);
-        }
-    }
+    let rows = blocked_rows(&a.runs, SANDBOX_MAX_ROWS);
     let mut r = 4;
-    for ((sub, name, args, action), tests) in &agg {
-        let shown = tests.iter().take(6).copied().collect::<Vec<_>>().join(", ");
-        let cells = [text(sub), text(name), text(args), text(action), count(tests.len()), text(shown)];
+    for row in &rows {
+        let cells =
+            [text(row.sub), text(row.name), text(&row.args), text(row.action), count(row.count), text(&row.tests)];
         row_of(ws, r, &cells, &wrap())?;
         r += 1;
     }
-    if agg.is_empty() {
+    if rows.is_empty() {
         let message =
             if a.static_only { "--static-only：沒有執行受測程式。" } else { "沒有任何危險 syscall。" };
         ws.write_string_with_format(4, 0, message, &base())?;
@@ -1282,6 +1360,7 @@ fn summary_sheet(wb: &mut Workbook, a: &Analysis) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::Event;
 
     #[test]
     fn every_scored_metric_has_a_column_and_a_weight_cell() {
@@ -1303,6 +1382,68 @@ mod tests {
 (IF(ISNUMBER(E2),E2*'設定'!$C$5,0)+IF(ISNUMBER(F2),F2*'設定'!$C$6,0))/\
 (IF(ISNUMBER(E2),'設定'!$C$5,0)+IF(ISNUMBER(F2),'設定'!$C$6,0)))"
         );
+    }
+
+    fn run_of(sub: &str, test: &str, blocked: Vec<Event>, file_writes: Vec<String>) -> RunRecord {
+        RunRecord {
+            sub: sub.into(),
+            test: test.into(),
+            mutant: false,
+            status: "AC",
+            exit_code: Some(0),
+            signal: None,
+            wall_ms: 0.0,
+            raw_count: blocked.len(),
+            core_count: blocked.len(),
+            distinct: 1,
+            stdout_hash: 0,
+            top_tokens: String::new(),
+            blocked,
+            file_writes,
+            stderr_tail: String::new(),
+            cut_mode: "起始標記",
+        }
+    }
+
+    fn call(name: &str, arg: usize) -> Event {
+        Event { name: name.into(), args: format!("{arg:06}) = -1 EPERM (INJECTED)"), injected: true }
+    }
+
+    #[test]
+    fn a_flood_of_distinct_arguments_becomes_one_summary_row_per_call() {
+        // two tests: 20000 distinct kill(), the same ones again in the second, and one unlink()
+        let kills = || (0..20_000).rev().map(|i| call("kill", i)).collect::<Vec<_>>();
+        let mut second = kills();
+        second.push(call("unlink", 1));
+        let writes = (0..2000).map(|i| format!("f{i:04}")).collect();
+        let runs = [run_of("a", "01", kills(), writes), run_of("a", "02", second, vec![])];
+        let rows = blocked_rows(&runs, SANDBOX_MAX_ROWS);
+
+        assert_eq!(rows.len(), 2 * (SANDBOX_VARIANTS + 1) + 1);
+        let of = |name: &str| rows.iter().filter(|r| r.name == name).collect::<Vec<_>>();
+        let kill = of("kill");
+        // the first ones in sort order are listed, whatever order they came in
+        assert_eq!((kill[0].args.as_str(), kill[0].count), ("000000) = -1 EPERM (INJECTED)", 2));
+        assert!(kill[SANDBOX_VARIANTS - 1].args.starts_with("000049)"));
+        let rest = kill[SANDBOX_VARIANTS];
+        assert_eq!(rest.args, "（另有 19950 種參數、共 39900 次未列出）");
+        assert_eq!((rest.count, rest.tests.as_str()), (39_900, "01, 02"));
+        assert_eq!(kill.iter().map(|r| r.count).sum::<usize>(), 40_000);
+        assert_eq!(of("openat (寫入)").iter().map(|r| r.count).sum::<usize>(), 2000);
+        // another syscall keeps its own rows
+        assert_eq!(of("unlink").len(), 1);
+    }
+
+    #[test]
+    fn the_sandbox_sheet_stops_before_the_row_limit() {
+        let runs: Vec<RunRecord> = (0..30)
+            .map(|s| run_of(&format!("s{s:02}"), "1", vec![call("kill", s), call("socket", s)], vec![]))
+            .collect();
+        assert_eq!(blocked_rows(&runs, 60).len(), 60);
+        let rows = blocked_rows(&runs, 10);
+        assert_eq!(rows.len(), 10);
+        assert_eq!((rows[8].sub, rows[9].sub), ("s04", ""));
+        assert_eq!(rows[9].args, "（超過列數上限，另有 51 列未列出）");
     }
 
     #[test]

@@ -151,7 +151,8 @@ mod tests {
     fn check(nodes: Vec<Node>) -> Result<Tree> {
         let originals = HashMap::from([("/b/a.cpp".to_string(), "/s/a.cpp".to_string())]);
         let roots = if nodes.is_empty() { vec![] } else { vec![0] };
-        adopt(Tree { nodes, roots, errors: vec!["/b/a.cpp:1:1: error: x".into()] }, &originals, "/b/")
+        let errors = vec!["/b/a.cpp:1:1: error: x".into()];
+        adopt(Tree { nodes, roots, errors, ..Default::default() }, &originals, "/b/")
     }
 
     #[test]

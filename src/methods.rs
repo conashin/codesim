@@ -6,7 +6,7 @@ pub const METHODS: &[[&str; 7]] = &[
     ["Regex 正規化", "文字（前處理）", "去註解、壓空白、識別字換成 ID、常數換成 N/S、去除 #include，再交給其他方法。", "改名、改註解、改常數", "regex 無法完整解析 C++ 模板與巨集", "—", "已實作：所有 token 類方法的前處理"],
     ["Token n-gram Jaccard / 包含率", "Token", "正規化 token 串切成 k-gram 集合，比 Jaccard 或包含率。", "改名、排版、部分複製（包含率）", "插入死碼稀釋 Jaccard；區塊內重排會打斷 n-gram", "—", "已實作：Token n-gram (k=5)"],
     ["Winnowing (MOSS)", "Token / 指紋", "對所有 k-gram 雜湊，每個視窗 w 取最小值當指紋；保證長度 ≥ w+k−1 的相符一定被找到。", "插入、刪除、區塊搬移；可擴展到大量作業", "沒有語意；細碎重排與死碼會降分", "Schleimer, Wilkerson, Aiken, SIGMOD 2003 — https://sschleimer.warwick.ac.uk/Maths/winnowing.pdf", "已實作：Winnowing (k=5, w=4)，並以全班出現頻率做 idf 加權壓低樣板碼"],
-    ["Greedy String Tiling (JPlag)", "Token", "反覆找最長且未標記的共同 token 子字串（≥ 最小長度）當作 tile，相似度 = 2×覆蓋 ÷ 總長。", "區塊搬移、改名、整段重排", "區塊內插入 token 會切斷 tile", "Wise 1993; Prechelt et al., J.UCS 2002 (JPlag)", "已實作：GST (最小長度 8，雜湊索引加速)，並輸出相符行號區段"],
+    ["Greedy String Tiling (JPlag)", "Token", "反覆找最長且未標記的共同 token 子字串（≥ 最小長度）當作 tile，相似度 = 2×覆蓋 ÷ 總長。", "區塊搬移、改名、整段重排", "區塊內插入 token 會切斷 tile", "Wise 1993; Prechelt et al., J.UCS 2002 (JPlag)", "已實作：GST (最小長度 8，雜湊索引加速；超過運算上限時不計)，並輸出相符行號區段"],
     ["Dolos", "Token / 指紋", "用 tree-sitter 依語法樹切 token，再做 winnowing 指紋與視覺化。", "同 Winnowing，且不受識別字與排版影響", "仍屬 token 指紋的限制", "Maertens et al., SoftwareX 2024 — https://github.com/dodona-edu/dolos", "未實作（可作為外部引擎）"],
     ["Sherlock", "Token / 文字", "去空白與註解後轉 token 串，找共同 token 段。", "原封複製與簡單修改", "無完整 parser，對結構改寫較弱", "Joy & Luck, IEEE Trans. Education 1999", "未實作"],
     ["AST 子樹雜湊 (CloneDR)", "樹", "由下而上雜湊每個子樹，同雜湊桶內再比對，向上擴展成最大 clone。", "改名、排版、表達式層級改寫", "語句重排與插入節點會改變雜湊；需要完整 parser", "Baxter et al., ICSM 1998", "已實作：AST 路徑與子樹雜湊的加權 Jaccard（libclang）"],

@@ -148,3 +148,171 @@ int main() {\n    int a[2] = {2, 1};\n    s(a, 2);\n}\n";
     assert_eq!(status("own"), "通過");
     assert_eq!(status("multi"), "通過");
 }
+
+/// `p[1]` inside `depth` pairs of parentheses.
+fn nested(depth: usize) -> String {
+    format!(
+        "#include <cstdio>\nint main() {{\n    int a[3] = {{1, 2, 3}};\n    int *p = a;\n    int s = *p;\n\
+    s += {}p[1]{};\n    printf(\"%d\\n\", s);\n    return 0;\n}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    )
+}
+
+const PLAIN: &str = "int main() { int x = 0; int *p = &x; return *p; }\n";
+
+#[test]
+fn what_gcc_accepts_is_checked_or_reported_as_unknown() {
+    // links whether `main.c` is built as C or, as next to any other C++ file, as C++
+    let multi_main = "#ifdef __cplusplus\nextern \"C\"\n#endif\nint helper(int *p);\n\
+int main(void) { int a[2] = {1, 2}; return helper(a) - *a - 1; }\n";
+    // `.C` is C++ to GCC: read as C, `template` does not parse
+    let multi_util = "template <class T> T second(T *p) { return p[1]; }\n\
+extern \"C\" int helper(int *p) { return second(p); }\n";
+    let gnu = "#include <stdio.h>\nint main(void) {\n    int a[3] = {1, 2, 3};\n    int *p = a;\n\
+    int get(void) { return p[1]; }\n    printf(\"%d\\n\", get() + *p);\n    return 0;\n}\n";
+    let files = [
+        ("paren.cpp", nested(300)),
+        // deeper than the AST may be: the build succeeds, so this must not count as clean
+        ("deeper.cpp", nested(1500)),
+        ("multi/main.c", multi_main.to_string()),
+        ("multi/util.C", multi_util.to_string()),
+        ("gnu.c", gnu.to_string()),
+        ("z.cpp", PLAIN.to_string()),
+    ];
+    let Some(v) = analyse("accepted", &files) else { return };
+    for sub in ["paren", "deeper", "multi", "gnu"] {
+        assert_eq!(v["submissions"][sub]["build_ok"], true, "{sub}: {}", v["submissions"][sub]["build_log"]);
+    }
+    let status: Vec<String> =
+        ["paren", "deeper", "multi", "gnu", "z"].iter().map(|s| format!("{s}={}", r01(&v, s).0)).collect();
+    assert_eq!(status, ["paren=違規", "deeper=無法分析", "multi=違規", "gnu=無法分析", "z=通過"]);
+    // an incomplete tree is not compared either, and the pair says so
+    let pair = v["pairs"].as_array().unwrap().iter().find(|p| p["a"] == "gnu" || p["b"] == "gnu").unwrap();
+    let metrics = &pair["static_metrics"];
+    assert!(metrics["ast_path"].is_null() && metrics["pdg"].is_null(), "{pair}");
+    assert!(pair["notes"].to_string().contains("gnu: AST"), "{pair}");
+}
+
+/// Differences between the two compilers that leave the tree whole must not cost a verdict.
+#[test]
+fn code_that_clang_reads_completely_keeps_its_verdict() {
+    // each of these is an error to clang by default and a warning to GCC
+    let implicit = "static counter;\nvoid take(int);\nint zero(void) { return; }\n\
+int main(void) {\n    int x = 0;\n    int *p = &x;\n    char *q = 1;\n    void (*f)(char *) = take;\n\
+    printf(\"%d\\n\", *p);\n    return counter;\n}\nvoid take(int v) {}\n";
+    // clang rejects parts of GCC's intrinsics headers, which says nothing about this file
+    let intrinsics = "#ifdef __x86_64__\n#include <immintrin.h>\n#endif\nstruct S { char c; };\n\
+int main() { int x = 0; int *p = &x; S s = {*p}; return s.c; }\n";
+    let files = [("implicit.c", implicit.to_string()), ("intrinsics.cpp", intrinsics.to_string())];
+    let Some(v) = analyse("complete", &files) else { return };
+    for sub in ["implicit", "intrinsics"] {
+        assert_eq!(v["submissions"][sub]["build_ok"], true, "{sub}: {}", v["submissions"][sub]["build_log"]);
+    }
+    assert_eq!(r01(&v, "implicit").0, "通過", "{}", r01(&v, "implicit").1);
+    assert_eq!(r01(&v, "intrinsics").0, "通過", "{}", r01(&v, "intrinsics").1);
+    assert!(v["pairs"][0]["static_metrics"]["ast_path"].is_number(), "{}", v["pairs"][0]);
+}
+
+#[test]
+fn one_deeply_nested_statement_does_not_hide_a_copy() {
+    let body =
+        "#include <cstdio>\nint total(int *v, int n) {\n    int s = 0;\n    EXTRA\n    for (int i = 0; i < n; ++i) {\n\
+        if (*(v + i) > 0) s += *(v + i); else s -= *(v + i);\n    }\n    return s;\n}\n\
+int main() {\n    int a[4] = {1, -2, 3, -4};\n    int s = total(a, 4);\n    int k = 0;\n    while (k < s) k += 2;\n\
+    printf(\"%d %d\\n\", s, k);\n    return 0;\n}\n";
+    // the same statement in one pair of parentheses and in more than libclang allows by default
+    let padded = |depth: usize| body.replace("EXTRA", &format!("s = {}s{};", "(".repeat(depth), ")".repeat(depth)));
+    let files = [("a.cpp", body.replace("EXTRA", "")), ("b.cpp", padded(1)), ("c.cpp", padded(300))];
+    let Some(v) = analyse("padded", &files) else { return };
+    let metrics = |other: &str| {
+        let pairs = v["pairs"].as_array().unwrap();
+        let p = pairs.iter().find(|p| p["a"] == "a" && p["b"] == other).unwrap();
+        ["ast_path", "ast_subtree", "pdg"].map(|m| p["static_metrics"][m].as_f64())
+    };
+    assert_eq!(metrics("c"), metrics("b"));
+    assert!(metrics("c").iter().all(|m| *m > Some(0.8)), "{:?}", metrics("c"));
+}
+
+#[test]
+fn a_header_of_the_submission_does_not_replace_a_system_header() {
+    let main = "#include <assert.h>\nint main() {\n    int a[3] = {1, 2, 3};\n    int *p = a;\n\
+    assert(p[1] == 2);\n    return *p - 1;\n}\n";
+    let files = [
+        ("shadow/main.cpp", main.to_string()),
+        ("shadow/assert.h", "#define assert(x)\n".to_string()),
+        ("z.cpp", PLAIN.to_string()),
+    ];
+    let Some(v) = analyse("shadow", &files) else { return };
+    assert_eq!(r01(&v, "shadow").0, "違規", "{}", r01(&v, "shadow").1);
+    assert_eq!(hits(&v, "shadow"), ["5"]);
+}
+
+/// Sorting through pointers, written as the course requires.
+const POINTER_SORT: &str = "#include <cstdio>\n\
+void sort_values(int *v, int n) {\n    for (int i = 0; i < n; ++i) {\n        for (int j = 0; j + 1 < n - i; ++j) {\n\
+            if (*(v + j) > *(v + j + 1)) {\n                int t = *(v + j);\n                *(v + j) = *(v + j + 1);\n\
+                *(v + j + 1) = t;\n            }\n        }\n    }\n}\n\
+int total(const int *v, int n) {\n    int s = 0;\n    for (int i = 0; i < n; ++i) {\n        s += *(v + i);\n    }\n\
+    return s;\n}\n\
+int main() {\n    int n = 0;\n    int a[100];\n    if (scanf(\"%d\", &n) != 1) return 1;\n\
+    for (int i = 0; i < n; ++i) scanf(\"%d\", a + i);\n    sort_values(a, n);\n\
+    for (int i = 0; i < n; ++i) printf(\"%d \", *(a + i));\n    printf(\"\\n%d\\n\", total(a, n));\n    return 0;\n}\n";
+
+/// g++ accepts this and libclang does not, so one unused line makes the tree incomplete.
+const UNREADABLE: &str = "static void spare() { void *q = __builtin_apply_args(); (void)q; }\n";
+
+#[test]
+fn one_line_libclang_cannot_read_does_not_improve_a_verdict() {
+    let copy = POINTER_SORT.replace("int main()", &format!("{UNREADABLE}int main()"));
+    // the required dereference is never used
+    let without = format!("#include <cstdio>\n{UNREADABLE}int main() {{ int x = 1; printf(\"%d\\n\", x); }}\n");
+    // nor is it lifted by a directive that makes the tree unverifiable
+    let renamed = "#include <cstdio>\n#line 100 \"other.h\"\nint main() { return 0; }\n";
+    let files = [
+        ("orig.cpp", POINTER_SORT.to_string()),
+        ("copy.cpp", copy),
+        ("without.cpp", without),
+        ("renamed.cpp", renamed.to_string()),
+    ];
+    let Some(v) = analyse("unreadable", &files) else { return };
+    for sub in ["copy", "without"] {
+        assert_eq!(v["submissions"][sub]["build_ok"], true, "{sub}: {}", v["submissions"][sub]["build_log"]);
+    }
+    let pair = v["pairs"].as_array().unwrap().iter().find(|p| p["a"] == "copy" && p["b"] == "orig").unwrap();
+    for metric in ["ast_path", "ast_subtree", "pdg"] {
+        assert!(pair["static_metrics"][metric].as_f64() > Some(0.8), "{metric}: {pair}");
+    }
+    assert_eq!(pair["verdict"], "高度可疑", "{pair}");
+    assert!(pair["notes"].to_string().contains("copy: AST"), "{pair}");
+    // a requirement that was not met stays reported, for the teacher to check
+    for sub in ["without", "renamed"] {
+        let rule = &v["submissions"][sub]["rules"]["R02"];
+        assert_eq!(rule["status"], "違規", "{sub}: {rule}");
+        assert!(rule["note"].as_str().unwrap().contains("請人工確認"), "{sub}: {rule}");
+        assert_eq!(v["submissions"][sub]["error_violations"], 1, "{}", v["submissions"][sub]);
+    }
+}
+
+/// A variable-length array with an initialiser is refused by clang, which still reads all of it.
+#[test]
+fn an_initialised_variable_length_array_costs_nothing() {
+    let code = "#include <cstdio>\nint main() {\n    int n = 3;\n    int a[n + 1] = {0};\n    long long b[n] = {};\n\
+    int dp[n][n] = {};\n    bool used[n] = {false};\n    int *p = a;\n    *p = 1;\n\
+    printf(\"%d\\n\", *p + (int)(b[0] + dp[0][0] + used[0]));\n    return 0;\n}\n";
+    // what is inside such an initialiser is still looked at
+    let inside = "#include <cstdio>\nint main() {\n    int n = 3;\n    int q[3] = {1, 2, 3};\n    int *p = q;\n\
+    int a[n] = {p[1]};\n    printf(\"%d\\n\", *a);\n    return 0;\n}\n";
+    let files = [("a.cpp", code.to_string()), ("b.cpp", code.to_string()), ("inside.cpp", inside.to_string())];
+    let Some(v) = analyse("vla", &files) else { return };
+    for sub in ["a", "inside"] {
+        assert_eq!(v["submissions"][sub]["build_ok"], true, "{sub}: {}", v["submissions"][sub]["build_log"]);
+    }
+    let rules = &v["submissions"]["a"]["rules"];
+    assert_eq!([&rules["R02"]["status"], &rules["R03"]["status"]], ["通過", "通過"], "{rules}");
+    assert_eq!(r01(&v, "inside").0, "違規", "{}", r01(&v, "inside").1);
+    assert_eq!(v["submissions"]["inside"]["rules"]["R03"]["status"], "通過");
+    let pair = v["pairs"].as_array().unwrap().iter().find(|p| p["a"] == "a" && p["b"] == "b").unwrap();
+    assert_eq!(pair["static_metrics"]["ast_path"], 1.0, "{pair}");
+    assert!(!pair["notes"].to_string().contains("AST"), "{pair}");
+}
