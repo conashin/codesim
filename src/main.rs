@@ -107,6 +107,7 @@ fn main() -> Result<()> {
             return astworker::worker_main(&job);
         }
         Some(a) if a == sandbox::INIT_SUBCOMMAND => return sandbox::init_main(args),
+        Some(a) if a == sandbox::JANITOR_SUBCOMMAND => return sandbox::janitor_main(args),
         _ => {}
     }
     let cli = Cli::parse();

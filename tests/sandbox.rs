@@ -1713,3 +1713,124 @@ fn a_host_without_seccomp_can_still_compare_sources() {
     assert!(!out.status.success() && log.contains("seccomp"), "{log}");
     fs::remove_dir_all(&d).unwrap();
 }
+
+/// Pids of the processes with this name; the probe below gives itself one.
+fn named(name: &str) -> Vec<String> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == name))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn wait_until(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !done() {
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+/// Ctrl-C, `timeout` and `kill` end codesim before it can end anything itself: the program it was
+/// running must not stay, nor the copies of the submissions.
+#[test]
+#[ignore = "needs root"]
+fn nothing_is_left_when_codesim_is_terminated() {
+    use std::os::unix::process::CommandExt;
+    const NO_SETUID: &[&str] = &["setpriv", "--inh-caps=-setuid,-setgid", "--bounding-set=-setuid,-setgid", "--"];
+    let hosts: [(&str, &[&str], Option<&str>); 4] = [
+        ("ns", &[], None),
+        ("nons", NO_SYS_ADMIN, None),
+        ("nostrace", &[], Some("/nonexistent")),
+        ("noprivdrop", NO_SETUID, None),
+    ];
+    let mut failures = Vec::new();
+    for (i, (host, wrap, path)) in hosts.into_iter().enumerate() {
+        for sig in ["KILL", "TERM", "INT"] {
+            let name = format!("zz{}{i}{}", std::process::id() % 100_000, &sig[..1]);
+            let d = workdir(&format!("term-{host}-{sig}"));
+            // without a privilege drop, try to hold open whatever the init of the run is watching
+            let src = format!(
+                "#include <fcntl.h>\n#include <sys/prctl.h>\n#include <unistd.h>\n#include <cstdio>\n#include <cstring>\n\
+                 int main(){{ char c[32] = {{0}}, p[64]; FILE *f = fopen(\"/proc/1/comm\", \"r\");\n\
+                   if (f && fgets(c, sizeof c, f) && !strncmp(c, \"codesim-helper\", 14))\n\
+                     for (int fd = 3; fd < 64; ++fd) {{ snprintf(p, sizeof p, \"/proc/1/fd/%d\", fd); open(p, O_WRONLY | O_NONBLOCK); }}\n\
+                   prctl(PR_SET_NAME, \"{name}\"); sleep(40); }}\n"
+            );
+            put(&d, "a.cpp", &src);
+            put(&d, "b.cpp", &src);
+            fs::write(d.join("tests/1.in"), "").unwrap();
+            fs::write(d.join("tests/1.out"), "ok\n").unwrap();
+            let exe = env!("CARGO_BIN_EXE_codesim");
+            let mut c = match wrap.split_first() {
+                Some((first, rest)) => {
+                    let mut c = Command::new(first);
+                    c.args(rest).arg(exe);
+                    c
+                }
+                None => Command::new(exe),
+            };
+            c.arg(d.join("subs")).arg("--tests").arg(d.join("tests")).arg("--json").arg(d.join("o.json"));
+            c.args(["--mutate", "0", "--no-lint", "--no-valgrind", "--jobs", "1", "--wall", "40"]);
+            c.envs(path.map(|p| ("PATH", p)));
+            if host == "noprivdrop" {
+                c.arg("--allow-unprivileged");
+            }
+            // a group of its own, signalled as a whole, as a terminal and `timeout` do
+            c.process_group(0).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            let mut codesim = c.spawn().unwrap();
+            assert!(wait_until(60, || !named(&name).is_empty()), "{host} {sig}: the program never started");
+            let cwd = fs::read_link(format!("/proc/{}/cwd", named(&name)[0])).unwrap();
+            let run = cwd
+                .ancestors()
+                .find(|a| {
+                    a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("run_"))
+                        && a.parent().is_some_and(|p| p.ends_with("codesim") || p.ends_with(".cache/codesim"))
+                })
+                .unwrap_or_else(|| panic!("{host} {sig}: no run directory in {}", cwd.display()))
+                .to_path_buf();
+            assert!(run.exists());
+            let group = format!("-{}", codesim.id());
+            assert!(Command::new("kill").args(["-s", sig, "--", &group]).status().unwrap().success());
+            codesim.wait().unwrap();
+            if !wait_until(10, || named(&name).is_empty()) {
+                failures.push(format!("{host} {sig}: the program is still running"));
+                for pid in named(&name) {
+                    let _ = Command::new("kill").args(["-9", &pid]).status();
+                }
+            }
+            if !wait_until(10, || !run.exists()) {
+                failures.push(format!("{host} {sig}: {} is left behind", run.display()));
+                let _ = fs::remove_dir_all(&run);
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Neither what codesim uses to end its runs nor what its caller left open reaches the programs, and
+/// signals the caller ignored stay ignored.
+#[test]
+#[ignore = "needs root"]
+fn programs_inherit_only_the_standard_descriptors_and_dispositions() {
+    let d = workdir("inherit");
+    let src = "#include <signal.h>\n#include <sys/stat.h>\n#include <cstdio>\n#include <initializer_list>\n\
+        int main(){ struct stat s; int n = 0; for (int fd = 3; fd < 1024; ++fd) if (fstat(fd, &s) == 0) n += printf(\"%d \", fd);\n\
+          for (int sig : {SIGHUP, SIGINT, SIGTERM}) { struct sigaction a; if (sigaction(sig, 0, &a) || a.sa_handler != SIG_IGN) n += printf(\"s%d \", sig); }\n\
+          if (!n) puts(\"ok\"); }\n";
+    put(&d, "a.cpp", src);
+    put(&d, "b.cpp", src);
+    fs::write(d.join("tests/1.in"), "").unwrap();
+    fs::write(d.join("tests/1.out"), "ok\n").unwrap();
+    let file = d.join("left-open");
+    let script = "trap '' HUP INT TERM; exec 9>\"$1\"; shift; exec \"$@\"";
+    let v = codesim(&d, &["sh", "-c", script, "sh", file.to_str().unwrap()], &["--no-lint", "--no-valgrind"], &[]);
+    expect_ac(&v, "a");
+    expect_ac(&v, "b");
+    fs::remove_dir_all(&d).unwrap();
+}

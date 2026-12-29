@@ -183,9 +183,11 @@ chmod -R go-rwx submissions tests
 
 無法建立 namespace 的環境（例如容器沒有 `CAP_SYS_ADMIN`）仍可執行，但提交之間的隔離較弱：啟動訊息與「設定」工作表的「注意」會列出缺了什麼。
 
-**提交之間**：受測程式預設一次只執行一個（編譯與 lint 仍平行），人數多時明顯比同時執行慢。有 mount namespace 時，`/dev` 只有 `null`、`zero`、`full`、`random`、`urandom` 與私有的 `shm`，且不記錄檔案存取時間。`/tmp`、`/run`、`/var` 等處任何人可寫的目錄換成拋棄式目錄；根目錄第一層與 `/srv`、`/opt`、`/home`、`/usr/local`、`/mnt`、`/media` 往下三層內任何人可寫的目錄改為唯讀（內容仍看得到）。
+**提交之間**：受測程式預設一次只執行一個（編譯與 lint 仍平行），人數多時明顯比同時執行慢。有 mount namespace 時，`/dev` 只有 `null`、`zero`、`full`、`random`、`urandom` 與私有的 `shm`（沒有虛擬終端機，開啟 `/dev/ptmx` 得到 `ENOENT`），且不記錄檔案存取時間。`/tmp`、`/run`、`/var` 等處任何人可寫的目錄換成拋棄式目錄；根目錄第一層與 `/srv`、`/opt`、`/home`、`/usr/local`、`/mnt`、`/media` 往下三層內任何人可寫的目錄改為唯讀（內容仍看得到）。
 
-**受測程式不能用的功能**（回傳 `EPERM`，多數列在「沙箱攔截」）：`memfd`、`MAP_SHARED` 對映（唯讀的檔案對映自動改為私有對映，照常可用；Python `mmap` 模組的預設模式可寫，仍被拒絕）、`vmsplice` / `splice`、訊息佇列與號誌、檔案鎖（含 `sqlite3` 的檔案資料庫）、`inotify` / `fanotify`、修改檔案時間、虛擬終端機；沒有 `--allow-threads` 時另含非 private 的 futex。`fcntl` 只放行複製描述子、讀寫描述子與檔案狀態旗標、查詢 pipe 大小。`sendfile` 回傳 `ENOSYS`。
+**受測程式不能用的功能**（回傳 `EPERM`，多數列在「沙箱攔截」）：`memfd`、`MAP_SHARED` 對映（唯讀的檔案對映自動改為私有對映，照常可用；Python `mmap` 模組的預設模式可寫，仍被拒絕）、`vmsplice` / `splice`、訊息佇列與號誌、檔案鎖（含 `sqlite3` 的檔案資料庫）、`inotify` / `fanotify`、修改檔案時間；沒有 `--allow-threads` 時另含非 private 的 futex。`fcntl` 只放行複製描述子、讀寫描述子與檔案狀態旗標、查詢 pipe 大小。`sendfile` 回傳 `ENOSYS`。
+
+**中途結束**：codesim 以任何方式結束（Ctrl-C、`kill`、`timeout`、崩潰）時，執行中的受測程式隨之結束，另一個清理行程刪除本次的工作目錄（未降權時提交與 codesim 同一使用者，不保證）。若清理行程一併被強制結束（例如 `pkill -9 codesim`、整個 cgroup 被終止，或 codesim 本身是容器的 PID 1，例如 `docker run` 未加 `--init`），`/var/lib/codesim/run_*`（非 root 時為 `~/.cache/codesim/run_*`）會留下提交副本，請自行刪除。
 
 **記憶體用量**：每個執行中的提交最多佔 `--mem` + 64 MB 的位址空間（剖析時 `--mem` + 512 MB），每個拋棄式可寫目錄另可放 32 MB、4096 個檔案。記憶體不足時，核心會優先終止受測程式而非 codesim（沒有 `CAP_SYS_RESOURCE` 時提交可取消這項偏好）。
 
