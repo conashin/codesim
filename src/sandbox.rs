@@ -19,15 +19,19 @@
 //!  6. filesystem   fresh working directory per run; outputs and trace files are readable by root
 //!     only and out of reach of other runs; whatever a tracee could have written is read back
 //!     without following links
+//!  7. lifeline     a socket pair of which only codesim holds one end. However codesim ends, the init
+//!     of every run sees it close and ends its processes, and a janitor removes the run directory.
+//!     A socket, unlike a pipe, cannot be opened again through /proc by another process
 use crate::lang::{Lang, Submission};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,8 +47,11 @@ const LINK_UNIFORM_C: &[&str] = &["-Wl,--no-as-needed", "-lm", "-Wl,--as-needed"
 /// uid and gid of `nobody`
 const NOBODY: u32 = 65534;
 const SETPRIV: &[&str] = &["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--"];
-/// `codesim __sandbox-init <report> <filter> <dev stage> <mount ns> <command>...`: see `init_main`
+/// `codesim __sandbox-init <report> <filter> <dev stage> <mount ns> <lifeline> <command>...`: see
+/// `init_main`
 pub const INIT_SUBCOMMAND: &str = "__sandbox-init";
+/// `codesim __sandbox-janitor <run directory>`, the lifeline on its stdin: see `janitor_main`
+pub const JANITOR_SUBCOMMAND: &str = "__sandbox-janitor";
 /// PATH of everything started here, the probes included
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// largest program taken over from the compiler
@@ -356,6 +363,9 @@ pub struct Sandbox {
     kill_on_exit: bool,
     /// the tracees' CPU limit can be set from outside, leaving strace out of it
     tracee_limit: bool,
+    /// nothing is ever written: it closes when codesim is gone, however that happens
+    lifeline: (UnixStream, UnixStream),
+    _janitor: std::process::Child,
     /// first execve to refuse under valgrind (None: profiling is not possible here)
     valgrind_exec_from: Option<u32>,
     counter: AtomicUsize,
@@ -556,6 +566,13 @@ pub fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     };
     let stage = args.next().context("缺少 /dev 路徑")?;
     let outer_ns = args.next().context("缺少 mount namespace")?;
+    let lifeline: RawFd = args.next().and_then(|a| a.to_str()?.parse().ok()).context("缺少生命線描述子")?;
+    // SAFETY: fcntl with integer arguments only.
+    ensure!(unsafe { libc::fcntl(lifeline, libc::F_GETFD) } >= 0, "生命線描述子無效");
+    // nothing else that is open may reach the command, the lifeline and what our caller left included
+    close_on_exec_above_stderr().context("無法整理描述子")?;
+    // a `pkill codesim` must not end us before the processes we watch over
+    outlive_termination();
     let program = args.next().context("缺少指令")?;
     let is_init = std::process::id() == 1;
     if !is_init {
@@ -580,9 +597,13 @@ pub fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         // SAFETY: `install_filter` is async-signal-safe.
         unsafe { command.pre_exec(move || install_filter(&filter)) };
     }
+    if closed_within(lifeline, 0) {
+        bail!("codesim 已結束");
+    }
     let mut child = command.spawn().context("無法啟動指令")?;
     // read while the command is a zombie: what it used itself and what its children did stay apart
-    let (own, children) = wait_for_exit(child.id()).and_then(|()| cpu_ms(child.id())).unwrap_or((0, 0));
+    let ended = wait_for_exit(child.id(), lifeline, is_init);
+    let (own, children) = ended.and_then(|()| cpu_ms(child.id())).unwrap_or((0, 0));
     let status = child.wait().context("無法等待指令")?;
     let orphans = if is_init { reap_exited() } else { end_leftovers() };
     let line = match status.signal() {
@@ -593,20 +614,100 @@ pub fn init_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .with_context(|| format!("無法寫入 {}", report.display()))
 }
 
-/// Wait until our child has ended, leaving it to be reaped.
-fn wait_for_exit(pid: u32) -> Option<()> {
+/// Every descriptor but the standard three is closed by the next `execve`.
+fn close_on_exec_above_stderr() -> io::Result<()> {
+    for entry in fs::read_dir("/proc/self/fd")? {
+        let fd = entry?.file_name().to_str().and_then(|n| n.parse::<RawFd>().ok());
+        if let Some(fd) = fd.filter(|&fd| fd > 2) {
+            // SAFETY: fcntl with integer arguments only.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+    Ok(())
+}
+
+/// Handle the signals that ask codesim to end, so that they do not end this process. A handler,
+/// unlike `SIG_IGN`, is not passed on to what we execute; a signal already ignored stays ignored.
+fn outlive_termination() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    let handler: extern "C" fn(libc::c_int) = nothing;
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler does nothing, which is async-signal-safe.
+        unsafe {
+            if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+/// Wait at most `ms` for the other end of the socket to be closed. Only closing is reported when no
+/// event is asked for.
+fn closed_within(socket: RawFd, ms: i32) -> bool {
+    let mut fd = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: one pollfd, which lives through the call.
+    unsafe { libc::poll(&mut fd, 1, ms) > 0 && fd.revents & libc::POLLHUP != 0 }
+}
+
+/// Wait until our child has ended, leaving it to be reaped. Should codesim go away first, nothing
+/// else would end the command at its time limit: end everything now.
+fn wait_for_exit(pid: u32, lifeline: RawFd, is_init: bool) -> Option<()> {
     loop {
-        // SAFETY: `info` is a plain structure that waitid fills in; WNOWAIT leaves the child be.
-        let rc = unsafe {
+        // SAFETY: `info` is a plain structure that waitid fills in, and leaves zeroed while the
+        // child runs; WNOWAIT leaves the child be.
+        let (rc, ended) = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+            let options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+            let rc = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options);
+            (rc, info.si_pid() != 0)
         };
-        if rc == 0 {
+        if rc == 0 && ended {
             return Some(());
         }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+        if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return None;
         }
+        if closed_within(lifeline, 3) {
+            // the init of a PID namespace takes everything in it along
+            if !is_init {
+                end_leftovers();
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Start the process that removes the run directory when we cannot: killed, interrupted or crashed.
+/// It has a session of its own, out of reach of what is sent to our process group.
+fn start_janitor(helper: &Path, root: &Path, lifeline: UnixStream) -> Result<std::process::Child> {
+    let mut c = Command::new(helper);
+    c.arg(JANITOR_SUBCOMMAND).arg(root).env_clear().current_dir("/");
+    c.stdin(OwnedFd::from(lifeline)).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    c.spawn().context("無法啟動清理行程")
+}
+
+/// Wait until codesim is gone, then remove what it left of its run directory.
+pub fn janitor_main(mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let root = PathBuf::from(args.next().context("缺少工作目錄")?);
+    ensure!(root.file_name().is_some_and(|n| n.as_bytes().starts_with(b"run_")), "不是執行目錄");
+    outlive_termination();
+    // returns when the other end is closed
+    let _ = io::stdin().read_to_end(&mut Vec::new());
+    // the runs are being ended at this same moment and may still add files
+    let until = Instant::now() + LEFTOVER_GRACE;
+    loop {
+        remove_tree(&root);
+        if fs::symlink_metadata(&root).is_err() || Instant::now() >= until {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1180,6 +1281,14 @@ impl Sandbox {
         let helper = root.join("codesim-helper");
         fs::copy("/proc/self/exe", &helper).context("無法複製執行檔供沙箱使用")?;
         chmod(&helper, 0o755);
+        // nobody removes the directory for us before the janitor is there
+        let (lifeline, janitor) = UnixStream::pair()
+            .context("無法建立生命線")
+            .and_then(|pair| {
+                let janitor = start_janitor(&helper, &root, pair.0.try_clone()?)?;
+                Ok((pair, janitor))
+            })
+            .inspect_err(|_| remove_tree(&root))?;
         let marker = root.join(MARKER_FILE);
         fs::write(&marker, MARKER_SRC)?;
         chmod(&marker, 0o644);
@@ -1226,6 +1335,8 @@ impl Sandbox {
             marker,
             kill_on_exit,
             tracee_limit: false,
+            lifeline,
+            _janitor: janitor,
             valgrind_exec_from: None,
             counter: AtomicUsize::new(1),
         };
@@ -1378,7 +1489,8 @@ impl Sandbox {
             (true, true) => "threads",
         };
         let stage = if self.private_dev { self.dev_stage.clone().into() } else { OsString::from("-") };
-        cmd.extend([filter.into(), stage, self.mount_ns_id.clone()]);
+        let lifeline = self.lifeline.0.as_raw_fd();
+        cmd.extend([filter.into(), stage, self.mount_ns_id.clone(), lifeline.to_string().into()]);
         cmd.extend(s.cmd.iter().map(OsString::from));
         let mut c = Command::new(&cmd[0]);
         c.args(&cmd[1..])
@@ -1406,6 +1518,8 @@ impl Sandbox {
         unsafe {
             c.pre_exec(move || {
                 libc::setsid();
+                // inherited as far as the init helper, which closes it for the command
+                libc::fcntl(lifeline, libc::F_SETFD, 0);
                 let set = |res, soft: u64, hard: u64| {
                     let r = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
                     libc::setrlimit(res, &r);
