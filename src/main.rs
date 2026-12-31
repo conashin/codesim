@@ -35,6 +35,9 @@ struct Cli {
     /// 規則 JSON（預設使用內建 rules.default.json）
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
+    /// 發給全班的共用程式碼（單一檔案或資料夾），比對時扣除
+    #[arg(long, value_name = "PATH")]
+    base: Option<PathBuf>,
     /// 輸出 Excel 路徑（未指定 --json 時預設 report.xlsx）
     #[arg(long, value_name = "XLSX")]
     out: Option<PathBuf>,
@@ -78,6 +81,9 @@ struct Cli {
 
 fn options(cli: &Cli) -> Result<engine::Options> {
     ensure!(cli.submissions.is_dir(), "找不到提交資料夾 {}", cli.submissions.display());
+    if let Some(b) = &cli.base {
+        ensure!(b.exists(), "找不到共用程式碼 {}", b.display());
+    }
     ensure!(cli.cpu > 0 && cli.cpu <= 3600, "--cpu 必須介於 1 到 3600");
     ensure!(cli.wall > 0.0 && cli.wall <= 3600.0, "--wall 必須大於 0 且不超過 3600");
     ensure!(cli.mem > 0 && cli.mem <= 1 << 20, "--mem 必須介於 1 到 1048576");
@@ -85,6 +91,7 @@ fn options(cli: &Cli) -> Result<engine::Options> {
         submissions: cli.submissions.clone(),
         tests: cli.tests.clone(),
         rules: cli.rules.clone(),
+        base: cli.base.clone(),
         limits: sandbox::Limits { cpu_sec: cli.cpu, wall_sec: cli.wall, mem_mb: cli.mem, ..Default::default() },
         jobs: cli.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
         run_jobs: cli.run_jobs,

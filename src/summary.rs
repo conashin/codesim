@@ -67,6 +67,8 @@ fn submission(a: &Analysis, s: &SubResult) -> Value {
         "pdg_data_edges": s.pdg.as_ref().map(|x| x.n_data),
         "pdg_ctrl_edges": s.pdg.as_ref().map(|x| x.n_ctrl),
         "opcodes": s.opcode_count,
+        "tokens": s.profile.toks.len(),
+        "common_tokens": s.profile.n_common(),
         "blocked": blocked,
         "blocked_syscalls": blocked_syscalls,
     })
@@ -106,6 +108,10 @@ pub fn to_json(a: &Analysis) -> Value {
             "privdrop": sb.privdrop, "valgrind": sb.valgrind, "jobs": sb.jobs, "run_jobs": sb.run_jobs,
             "notes": sb.notes,
         },
+        "base": a.base.as_ref().map(|b| json!({
+            "lang": b.lang.name(), "tokens": b.profile.toks.len(), "asm": b.opcode_grams.is_some(),
+            "ast": b.trees.is_some(), "note": b.note,
+        })),
         "libclang": a.libclang.as_ref().err().map_or("ok", String::as_str),
         "lint_tools": a.lint_tools,
         "weights": {

@@ -2,8 +2,8 @@
 //! profile) -> rules -> pairwise similarity and verdicts.
 use crate::ast::{self, AstFeatures, Tree};
 use crate::astworker;
-use crate::binsim::{asm_similarity, opcode_grams, parse_objdump, OBJDUMP};
-use crate::lang::{discover, discover_tests, normalize_output, Lang, Submission, TestCase};
+use crate::binsim::{opcode_grams, parse_objdump, OBJDUMP};
+use crate::lang::{discover, discover_base, discover_tests, normalize_output, Lang, Submission, TestCase};
 use crate::lint::{self, Diag, LintTools};
 use crate::pdg::{self, PdgFeatures};
 use crate::preprocess;
@@ -12,7 +12,7 @@ use crate::rules::{check_static, check_syscalls, load_rules, Rule, RuleResult, S
 use crate::sandbox::{Build, Limits, Sandbox, SandboxInfo};
 use crate::static_sim::{build_profile, cohort_idf, default_features, static_similarity, Region, StaticProfile};
 use crate::trace::{self, BehaviourProfile, Event};
-use crate::util::{count_map, fnv, weighted_jaccard};
+use crate::util::{count_map, fnv, jaccard, subtract, weighted_jaccard};
 use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
@@ -53,6 +53,8 @@ pub struct Options {
     pub submissions: PathBuf,
     pub tests: Option<PathBuf>,
     pub rules: Option<PathBuf>,
+    /// code given to everyone, left out of the comparison
+    pub base: Option<PathBuf>,
     pub limits: Limits,
     pub jobs: usize,
     /// how many untrusted programs may run at the same time
@@ -123,6 +125,46 @@ pub struct SubResult {
     pub behaviour: BehaviourProfile,
 }
 
+/// What the common code looks like to each metric.
+pub struct Base {
+    pub lang: Lang,
+    pub profile: StaticProfile,
+    /// None when it cannot be told apart in the machine code, which is then not compared
+    pub opcode_grams: Option<HashSet<u64>>,
+    /// None when it cannot be told apart in the trees, which are then not compared
+    pub trees: Option<(AstFeatures, PdgFeatures)>,
+    /// what is not compared, and why
+    pub note: Option<String>,
+}
+
+impl Base {
+    fn applies_to(&self, lang: Lang) -> bool {
+        (self.lang == Lang::Python) == (lang == Lang::Python)
+    }
+
+    /// Take the common code out of the metrics that `build_profile` does not cover.
+    fn subtract(&self, grams: &mut Option<HashSet<u64>>, ast: &mut Option<AstFeatures>, pdg: &mut Option<PdgFeatures>) {
+        match &self.opcode_grams {
+            Some(base) => {
+                grams.iter_mut().for_each(|g| g.retain(|h| !base.contains(h)));
+            }
+            None => *grams = None,
+        }
+        match &self.trees {
+            Some((base_ast, base_pdg)) => {
+                if let Some(a) = ast {
+                    subtract(&mut a.paths, &base_ast.paths);
+                    subtract(&mut a.subtrees, &base_ast.subtrees);
+                }
+                if let Some(p) = pdg {
+                    subtract(&mut p.edges, &base_pdg.edges);
+                }
+            }
+            None => (*ast, *pdg) = (None, None),
+        }
+    }
+}
+
 pub struct PairResult {
     pub a: String,
     pub b: String,
@@ -148,6 +190,7 @@ pub struct PairResult {
 
 pub struct Analysis {
     pub subs: Vec<SubResult>,
+    pub base: Option<Base>,
     pub tests: Vec<TestCase>,
     pub mutants: Vec<TestCase>,
     pub profile_test: Option<String>,
@@ -315,6 +358,40 @@ fn parse_trees(
             }
         })
         .collect()
+}
+
+/// The common code goes through the same sandbox as a submission.
+fn analyse_base(
+    sb: &Sandbox,
+    parser: &mut Result<astworker::Parser>,
+    sub: Submission,
+    features: &[(String, Regex)],
+) -> Result<Base> {
+    let profile = build_profile(sub.lang, &sub.read_all(), features, None);
+    ensure!(!profile.toks.is_empty(), "共用程式碼沒有任何內容");
+    let mut base = Base { lang: sub.lang, profile, opcode_grams: None, trees: None, note: None };
+    if sub.lang == Lang::Python {
+        return Ok(base);
+    }
+    let built = [build_one(sb, &sub)?];
+    let trees = parse_trees(parser, std::slice::from_ref(&sub), &built);
+    let [built] = built;
+    let compiled = built.build.ok;
+    base.opcode_grams = built.grams;
+    // a tree that is not whole would leave common code in the comparison
+    base.trees = trees
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .filter(|t| compiled && !t.incomplete)
+        .map(|t| (ast::features(&t), pdg::features(&t)))
+        .filter(|(_, p)| !p.over_budget);
+    base.note = match (&base.opcode_grams, &base.trees) {
+        (Some(_), Some(_)) => None,
+        (None, _) => Some("共用程式碼無法單獨編譯，所有配對不計機器碼、AST 與 PDG 相似度".into()),
+        (_, None) => Some("無法取得共用程式碼的 AST，所有配對不計 AST 與 PDG 相似度".into()),
+    };
+    Ok(base)
 }
 
 struct Dynamic {
@@ -499,7 +576,7 @@ fn run_dynamic(
     Ok(Dynamic { behaviour, events, runs, mutants, profile_test })
 }
 
-fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<PairResult> {
+fn pairwise(subs: &[SubResult], has_base: bool, tests: &[String], mutants: &[String]) -> Vec<PairResult> {
     let idf = cohort_idf(subs.iter().map(|s| &s.profile));
     let literal_df = count_map(subs.iter().flat_map(|s| s.profile.literals.iter().cloned()));
     let checks: Vec<HashSet<&str>> =
@@ -519,22 +596,36 @@ fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<Pai
             if let Some(v) = s.gst {
                 stat.insert("gst", v);
             }
-            if let Some(v) = asm_similarity(a.opcode_grams.as_ref(), b.opcode_grams.as_ref()) {
-                stat.insert("asm", v);
+            // two sides with nothing left but common code are not alike, there is nothing to compare
+            let left = |x: usize, y: usize| !has_base || x + y > 0;
+            if let (Some(x), Some(y)) = (&a.opcode_grams, &b.opcode_grams) {
+                if left(x.len(), y.len()) {
+                    stat.insert("asm", jaccard(x, y));
+                }
             }
             let mut tree = BTreeMap::new();
             if let (Some(x), Some(y)) = (&a.ast, &b.ast) {
-                tree.insert("ast_path", weighted_jaccard(&x.paths, &y.paths));
-                tree.insert("ast_subtree", weighted_jaccard(&x.subtrees, &y.subtrees));
+                if left(x.paths.len(), y.paths.len()) {
+                    tree.insert("ast_path", weighted_jaccard(&x.paths, &y.paths));
+                }
+                if left(x.subtrees.len(), y.subtrees.len()) {
+                    tree.insert("ast_subtree", weighted_jaccard(&x.subtrees, &y.subtrees));
+                }
             }
             if let (Some(x), Some(y)) = (&a.pdg, &b.pdg) {
-                tree.insert("pdg", weighted_jaccard(&x.edges, &y.edges));
+                if left(x.edges.len(), y.edges.len()) {
+                    tree.insert("pdg", weighted_jaccard(&x.edges, &y.edges));
+                }
             }
             // part of a tree may be missing, so what it does not share proves nothing; what it does
             // share is still there, and one unreadable line must not take it away
             let with: BTreeMap<_, _> = stat.iter().chain(&tree).map(|(k, v)| (*k, *v)).collect();
             if !(a.partial || b.partial) || weighted_score(&with, STATIC_W) > weighted_score(&stat, STATIC_W) {
                 stat = with;
+            }
+            let nothing_own = a.profile.nothing_own() || b.profile.nothing_own();
+            if nothing_own {
+                stat.values_mut().for_each(|v| *v = 0.0);
             }
             let d = trace::dynamic_similarity(&a.behaviour, &b.behaviour, tests, mutants);
             let mut rare_literals: Vec<String> = a
@@ -557,6 +648,9 @@ fn pairwise(subs: &[SubResult], tests: &[String], mutants: &[String]) -> Vec<Pai
             }
             if !(a.build_ok && b.build_ok) {
                 notes.push("至少一方編譯失敗，無行為分數".into());
+            }
+            if nothing_own {
+                notes.push("至少一方扣除共用程式碼後幾乎沒有剩下的程式碼：靜態分數為 0".into());
             }
             if s.gst.is_none() {
                 notes.push("GST 超過運算上限：本組不計 GST，相符區段可能不完整".into());
@@ -608,6 +702,11 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     let subs = discover(&opts.submissions).with_context(|| format!("探索提交失敗：{}", opts.submissions.display()))?;
     if subs.len() < 2 {
         bail!("至少需要 2 份提交才能比對");
+    }
+    let base_sub = opts.base.as_deref().map(discover_base).transpose()?;
+    if let Some(b) = &base_sub {
+        let same = |s: &Submission| (s.lang == Lang::Python) == (b.lang == Lang::Python);
+        ensure!(subs.iter().any(same), "沒有任何提交與共用程式碼（{}）的語言相同", b.lang.name());
     }
     let tests = if opts.static_only { Vec::new() } else { discover_tests(opts.tests.as_deref())? };
     let (rules, feat_override) = load_rules(opts.rules.as_deref())?;
@@ -677,6 +776,12 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         log(format!("      注意：libclang 無法完整解析 {}，AST 與 PDG 相似度只在會提高分數時計入", s.name));
     }
 
+    let base = base_sub.map(|b| analyse_base(&sb, &mut parser, b, &features)).transpose()?;
+    if let Some(b) = &base {
+        log(format!("      扣除共用程式碼：{} 個 token", b.profile.toks.len()));
+        b.note.iter().for_each(|n| log(format!("      注意：{n}")));
+    }
+
     let dynamic = if opts.static_only {
         log("[5/6] --static-only：不執行受測程式".into());
         Dynamic {
@@ -726,7 +831,8 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         .zip(dynamic.behaviour)
         .zip(partial)
         .map(|(((((sub, built), tree), diags), behaviour), partial)| {
-            let profile = build_profile(sub.lang, &sub.read_all(), &features);
+            let base = base.as_ref().filter(|b| b.applies_to(sub.lang));
+            let profile = build_profile(sub.lang, &sub.read_all(), &features, base.map(|b| &b.profile));
             let mut notes = Vec::new();
             // a parser that crashed or gave up leaves nothing to compare, which the pairs say
             if partial {
@@ -735,17 +841,21 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
                 notes.push("AST 無法解析：不計 AST 與 PDG".to_string());
             }
             let tree = tree.ok();
-            let ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
+            let mut ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
             let pdg = tree.as_ref().map(pdg::features);
             if pdg.as_ref().is_some_and(|f| f.over_budget) {
                 notes.push("PDG 超過運算上限：不計 PDG".into());
             }
-            let pdg = pdg.filter(|f| f.n_nodes > 0 && !f.over_budget);
+            let mut pdg = pdg.filter(|f| f.n_nodes > 0 && !f.over_budget);
+            let mut opcode_grams = built.grams;
+            if let Some(b) = base {
+                b.subtract(&mut opcode_grams, &mut ast, &mut pdg);
+            }
             SubResult {
                 build_ok: built.build.ok,
                 build_log: built.build.log,
                 opcode_count: built.opcode_count,
-                opcode_grams: built.grams,
+                opcode_grams,
                 ast_errors: tree.map(|t| t.errors).unwrap_or_default(),
                 sub,
                 profile,
@@ -761,12 +871,13 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
 
     let test_names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
     let mutant_names: Vec<String> = dynamic.mutants.iter().map(|t| t.name.clone()).collect();
-    let mut pairs = pairwise(&results, &test_names, &mutant_names);
+    let mut pairs = pairwise(&results, base.is_some(), &test_names, &mutant_names);
     score(&mut pairs);
     log(format!("[6/6] 完成 {} 組配對比對", pairs.len()));
 
     Ok(Analysis {
         subs: results,
+        base,
         tests,
         mutants: dynamic.mutants,
         profile_test: dynamic.profile_test,
