@@ -3,18 +3,24 @@
 //!
 //! 1. every conditional branch gets a marker `#pragma`, and g++ -E says which ones are live;
 //! 2. with dead branches and conditionals blanked and the system `#include`s set aside, g++ -E
-//!    expands the submission's own macros. System macros stay for libclang to expand.
+//!    expands the submission's own macros. System macros stay for libclang to expand, and of the
+//!    submission's definitions only those of keywords and literals reach it.
+//!
+//! The copies are then preprocessed in full and compared with the preprocessed submission: a difference
+//! means that libclang would not see the program that is compiled.
 //!
 //! g++ only ever runs through the sandbox tool runner, and only the lines that belong to the
 //! submission's own files are taken from its output.
 use crate::directives::{normalize, scan, Directive};
 use crate::lang::Lang;
 use crate::sandbox::{read_untrusted, Build, CopiedFile, Sandbox};
+use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 const WALL_SEC: f64 = 60.0;
 const MAX_OUTPUT: u64 = 64 << 20;
@@ -40,12 +46,217 @@ impl<E: std::error::Error> From<E> for Failure {
 }
 
 pub fn prepare(sb: &Sandbox, lang: Lang, build: &Build) -> Prepared {
-    let why = match rewrite(sb, lang, build) {
-        Ok(build) => return Prepared { build, unverified: None },
-        Err(Failure::Unfaithful(why)) => Some(why.to_string()),
-        Err(Failure::Broken(why)) => build.ok.then_some(why),
+    let (build, why) = match rewrite(sb, lang, build) {
+        Ok((copies, why)) => (copies, why.map(str::to_string)),
+        Err(Failure::Unfaithful(why)) => (build.clone(), Some(why.to_string())),
+        Err(Failure::Broken(why)) => (build.clone(), build.ok.then_some(why)),
     };
-    Prepared { build: build.clone(), unverified: why.map(|w| format!("無法確認 AST 涵蓋全部程式碼：{w}")) }
+    Prepared { build, unverified: why.map(|w| format!("無法確認 AST 涵蓋全部程式碼：{w}")) }
+}
+
+/// The tokens of preprocessed text, each marked when it is on a `#` line, which ends with a "\n". What a
+/// literal holds is left out (`""` and `0` stand for it): own macros are expanded in the copies, so `#x`
+/// or `__LINE__` inside a system macro may give another value there without any code being different.
+fn tokens(lang: Lang, text: &str) -> impl Iterator<Item = (&str, bool)> {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| {
+        // one alternative per kind of token, so that nothing is looked for inside another
+        Regex::new(concat!(
+            r#"\n|[ \t\r\x0b\x0c]+|(?:u8|[uUL])?R"[^()\\\s"]{0,16}\(|"#,
+            r#"(?:u8|[uUL])?(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|"#,
+            // a quote that nothing closes takes the rest of its line with it
+            r#"["'][^\n]*|\.?[0-9](?:[eE][+-]|[\w.])*|"#,
+            r#"(?:\$|[^\W\d]|[^\x00-\x7f\s\x{FFFD}])(?:[\w$]|[^\x00-\x7f\s\x{FFFD}])*|\S"#
+        ))
+        .unwrap()
+    });
+    let (mut at, mut line_start, mut directive) = (0, true, false);
+    // the end of the last literal: what is glued to it is its suffix and starts no raw string
+    let mut literal_end = usize::MAX;
+    std::iter::from_fn(move || loop {
+        let found = token.find_at(text, at)?;
+        let mut t = found.as_str();
+        at = found.end();
+        if t == "\n" {
+            line_start = true;
+            if std::mem::take(&mut directive) {
+                return Some((t, true));
+            }
+            continue;
+        }
+        if t.starts_with([' ', '\t', '\r', '\x0b', '\x0c']) {
+            continue;
+        }
+        directive |= line_start && t == "#";
+        line_start = false;
+        if t.starts_with(['"', '\'']) && !(t.len() > 1 && t.ends_with(&t[..1])) {
+            // a stray quote: kept as written
+        } else if let Some((prefix, delim)) = t.strip_suffix('(').and_then(|t| t.split_once("R\"")) {
+            if lang == Lang::C || literal_end == found.start() {
+                // no raw string: the prefix is a word, and what follows is read on its own
+                at = found.start() + prefix.len() + 1;
+            } else {
+                let close = format!("){delim}\"");
+                at = text[at..].find(&close).map_or(text.len(), |i| at + i + close.len());
+                literal_end = at;
+            }
+            // kept as written, so that nothing read into it by mistake is lost to the comparison
+            t = &text[found.start()..at];
+        } else if t.ends_with(['"', '\'']) {
+            literal_end = at;
+            t = "\"\"";
+        } else if t.trim_start_matches('.').starts_with(|c: char| c.is_ascii_digit()) {
+            t = "0";
+        }
+        return Some((t, directive));
+    })
+}
+
+/// Keywords and predefined macros of clang that g++ takes for ordinary names.
+const CLANG_ONLY: [&str; 14] = [
+    "__cdecl",
+    "__stdcall",
+    "__fastcall",
+    "__thiscall",
+    "__vectorcall",
+    "__regcall",
+    "__pascal",
+    "__private_extern__",
+    "_Nonnull",
+    "_Nullable",
+    "_Nullable_result",
+    "_Null_unspecified",
+    "__seg_gs",
+    "__seg_fs",
+];
+
+/// C11 keywords that g++ takes for ordinary names in C++.
+const C_ONLY: [&str; 7] =
+    ["_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local"];
+
+/// The names of the form `__x__` that are words of GNU C or C++, not macros.
+const GNU_WORDS: [&str; 17] = [
+    "__FUNCTION__",
+    "__PRETTY_FUNCTION__",
+    "__alignof__",
+    "__asm__",
+    "__attribute__",
+    "__complex__",
+    "__const__",
+    "__extension__",
+    "__imag__",
+    "__inline__",
+    "__label__",
+    "__real__",
+    "__restrict__",
+    "__signed__",
+    "__typeof__",
+    "__volatile__",
+    "__func__",
+];
+
+/// Whether clang may know a name that g++ takes for an ordinary one. g++ has expanded every macro it
+/// knows, so a `__x__` that is left and is none of its words can only be the submission's own name, or one
+/// that clang predefines, such as `__INT32_C_SUFFIX__` or `__clang__`.
+fn clang_may_know(name: &str) -> bool {
+    CLANG_ONLY.contains(&name)
+        || (name.len() > 4 && name.starts_with("__") && name.ends_with("__") && !GNU_WORDS.contains(&name))
+}
+
+/// Why libclang, or the comparison with g++, may take the submission's lines of pass-2 output for other
+/// code than g++ does.
+fn read_otherwise(lang: Lang, text: &str) -> Option<&'static str> {
+    let mut directive: Vec<&str> = Vec::new();
+    for (t, in_directive) in tokens(lang, text) {
+        if !in_directive {
+            if clang_may_know(t) || (lang == Lang::Cpp && C_ONLY.contains(&t)) {
+                return Some("使用 clang 另有意義的名稱");
+            }
+        } else if t != "\n" {
+            directive.push(t);
+        } else {
+            let why = directive_read_otherwise(lang, &directive);
+            if why.is_some() {
+                return why;
+            }
+            directive.clear();
+        }
+    }
+    directive_read_otherwise(lang, &directive)
+}
+
+/// The tokens of one `#` line.
+fn directive_read_otherwise(lang: Lang, line: &[&str]) -> Option<&'static str> {
+    // a complete literal on its line is read the same by everyone; anything else may not be
+    let half_raw =
+        |t: &&str| t.contains("R\"") && (t.contains('\n') || t.starts_with(['"', '\'']) || !t.ends_with('"'));
+    if line.iter().any(half_raw) {
+        return Some("指示詞中含不完整的 raw string");
+    }
+    match *line {
+        ["#", "pragma", "clang", "module" | "__debug", ..] => Some("含 clang 專用的 pragma"),
+        // they change which macros gcc has, but not under -E
+        ["#", "pragma", "GCC", "target" | "optimize", ..] if lang == Lang::C => Some("含改變編譯器巨集的 pragma"),
+        _ => None,
+    }
+}
+
+const KEYWORDS: &str = "alignas alignof asm auto bool break case catch char char16_t char32_t class const \
+constexpr const_cast continue decltype default delete do double dynamic_cast else enum explicit export \
+extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator \
+private protected public register reinterpret_cast restrict return short signed sizeof static \
+static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename \
+union unsigned using virtual void volatile wchar_t while _Bool __alignof__ __const__ __inline __inline__ \
+__int128 __restrict __restrict__ __signed__ __typeof__ __volatile__";
+
+/// The lines, counted from 0, that begin inside a raw string.
+fn lines_in_raw_strings(lang: Lang, text: &str) -> HashSet<usize> {
+    let mut inside = HashSet::new();
+    let (mut line, mut done) = (0, 0);
+    for (t, _) in tokens(lang, text).filter(|(t, _)| *t != "\n" && t.contains('\n')) {
+        // only a raw string spans lines, and it is yielded as the slice of `text` that it is
+        let at = t.as_ptr() as usize - text.as_ptr() as usize;
+        line += text[done..at].matches('\n').count();
+        done = at;
+        inside.extend((1..=t.matches('\n').count()).map(|k| line + k));
+    }
+    inside
+}
+
+/// A `#define` line of pass-2 output as the copy for libclang gets it. The system headers may test what
+/// the submission defines, so a macro that stands for keywords and literals stays. Any other is taken
+/// away, as are the names of the compiler's own words such as `__attribute__`, which system macros are
+/// built from: g++ has expanded it wherever it is used, and libclang must not expand it anywhere else, such as
+/// in a system macro or header. Should that change what the copy means, the comparison with g++ sees it.
+fn definition(lang: Lang, line: &[u8]) -> Option<Vec<u8>> {
+    static DEFINE: OnceLock<Regex> = OnceLock::new();
+    let define = DEFINE.get_or_init(|| Regex::new(r"^#define ([^\s(]+)(\(?)(.*)$").unwrap());
+    let text = String::from_utf8_lossy(line);
+    let found = define.captures(&text)?;
+    // names from other compilers that students define; the rest of the `__x` names are the headers' own
+    let habit = ["__forceinline", "__inline", "__int8", "__int16", "__int32", "__int64"].contains(&&found[1]);
+    let internal =
+        !habit && found[1].strip_prefix("__").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_lowercase()));
+    let words = !internal
+        && found[2].is_empty()
+        && tokens(lang, &found[3]).all(|(t, _)| {
+            matches!(t, "\"\"" | "0" | "(" | ")" | "-" | "+") || KEYWORDS.split_whitespace().any(|k| k == t)
+        });
+    Some(if words { line.to_vec() } else { format!("#undef {}", &found[1]).into_bytes() })
+}
+
+/// `#pragma x` as the operator that stands for it, which can share its line with other code.
+fn pragma_operator(line: &[u8]) -> Vec<u8> {
+    let body = line.trim_ascii().strip_prefix(b"#pragma ").unwrap_or(line);
+    let mut out = b"_Pragma(\"".to_vec();
+    for &c in body {
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    out.extend_from_slice(b"\")");
+    out
 }
 
 struct Source {
@@ -94,29 +305,31 @@ impl Source {
         out
     }
 
-    /// Index of the `#endif` closing an include guard that wraps the whole header.
-    fn guard_end(&self) -> Option<usize> {
-        let [first, define, ..] = self.directives.as_slice() else { return None };
+    /// Indexes of the `#ifndef` and the `#endif` of an include guard that closes the header. Includes,
+    /// pragmas and declarations may come before it.
+    fn guard(&self) -> Option<(usize, usize)> {
+        let start = self.directives.iter().position(|d| !matches!(d.name.as_str(), "include" | "pragma"))?;
+        let [first, define, ..] = &self.directives[start..] else { return None };
         let arg: String = first.arg.split_whitespace().collect();
         let name = match first.name.as_str() {
             "ifndef" => arg.as_str(),
             "if" => arg.strip_prefix("!defined").map(|a| a.trim_start_matches('(').trim_end_matches(')'))?,
             _ => return None,
         };
-        if self.is_source || self.trailing_code || first.code_before || name.is_empty() {
+        if self.is_source || self.trailing_code || name.is_empty() {
             return None;
         }
         if define.name != "define" || define.arg.split_whitespace().next() != Some(name) {
             return None;
         }
         let mut depth = 0;
-        for (i, d) in self.directives.iter().enumerate() {
+        for (i, d) in self.directives.iter().enumerate().skip(start) {
             if Self::opens(d) {
                 depth += 1;
             } else if d.name == "endif" {
                 depth -= 1;
                 if depth == 0 {
-                    return (i + 1 == self.directives.len()).then_some(i);
+                    return (i + 1 == self.directives.len()).then_some((start, i));
                 }
             } else if depth == 1 && Self::conditional(d) {
                 return None;
@@ -136,7 +349,7 @@ impl Source {
         held: &mut Vec<String>,
         tag: &str,
     ) -> Result<Resolved, Failure> {
-        let guard = self.guard_end().filter(|_| live.contains(&first_id));
+        let guard = self.guard().filter(|_| live.contains(&first_id));
         let mut out = self.text.clone();
         let mut id = first_id;
         // per open group: how many branches were live, and where the current dead one began
@@ -145,8 +358,8 @@ impl Source {
         // again at every level of nesting
         let mut dead = 0usize;
         for (i, d) in self.directives.iter().enumerate().filter(|(_, d)| Self::conditional(d)) {
-            if guard.is_some_and(|end| i == 0 || i == end) {
-                id += usize::from(i == 0);
+            if guard.is_some_and(|(start, end)| i == start || i == end) {
+                id += usize::from(guard.is_some_and(|g| i == g.0));
                 continue;
             }
             if Self::opens(d) {
@@ -190,12 +403,12 @@ impl Source {
             if out[d.start] == b' ' {
                 continue;
             }
-            let new = if guard.is_some() && i == 0 {
+            let new = if guard.is_some_and(|g| i == g.0) {
                 kept.push((line, format!("#ifndef {once}")));
                 format!("#ifndef {once}")
-            } else if guard.is_some() && i == 1 {
+            } else if guard.is_some_and(|g| i == g.0 + 1) {
                 format!("#define {once}")
-            } else if guard == Some(i) {
+            } else if guard.is_some_and(|g| i == g.1) {
                 kept.push((line, "#endif".into()));
                 continue;
             } else if d.name == "pragma" && d.arg.trim() == "once" {
@@ -316,8 +529,14 @@ fn merge(into: &mut Option<Lines>, part: Lines) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Split preprocessor output into the lines of the submission's own files.
-fn collect(output: &[u8], own: &HashMap<PathBuf, usize>, files: &mut [Option<Lines>]) -> Result<(), Failure> {
+/// Split preprocessor output into the lines of the submission's own files. `written` gets the same lines
+/// as g++ wrote them.
+fn collect(
+    output: &[u8],
+    own: &HashMap<PathBuf, usize>,
+    files: &mut [Option<Lines>],
+    written: &mut Vec<u8>,
+) -> Result<(), Failure> {
     let mut stack: Vec<(Option<usize>, Lines)> = vec![(None, Lines::new())];
     let mut line = 1;
     for l in output.split(|&c| c == b'\n') {
@@ -342,11 +561,20 @@ fn collect(output: &[u8], own: &HashMap<PathBuf, usize>, files: &mut [Option<Lin
             continue;
         }
         if let Some((Some(_), lines)) = stack.last_mut() {
+            written.extend_from_slice(l);
+            written.push(b'\n');
             let slot = lines.entry(line).or_default();
-            if !slot.is_empty() {
-                slot.push(b' ');
+            let pragma = |s: &[u8]| s.trim_ascii_start().starts_with(b"#pragma ");
+            // g++ puts a `_Pragma` on a line of its own; in the copy it goes back among the code
+            if pragma(slot) && !l.trim_ascii().is_empty() {
+                *slot = pragma_operator(slot);
             }
-            slot.extend_from_slice(l);
+            if slot.is_empty() {
+                slot.extend_from_slice(l);
+            } else {
+                slot.push(b' ');
+                slot.extend(if pragma(l) { pragma_operator(l) } else { l.to_vec() });
+            }
         }
         line += 1;
     }
@@ -399,7 +627,17 @@ fn preprocess(sb: &Sandbox, lang: Lang, dir: &Path, rel: &Path, extra: &[&str]) 
     })
 }
 
-fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
+/// Whether g++ makes the same program of the copies in `copies` as of the submission's files. Any way in
+/// which this module reads a file differently from the compiler ends up here.
+fn same_program(sb: &Sandbox, lang: Lang, original: &Path, copies: &Path, rel: &Path) -> Result<bool, Failure> {
+    let written = preprocess(sb, lang, original, rel, &["-P"])?;
+    let copied = preprocess(sb, lang, copies, rel, &["-P"])?;
+    let (written, copied) = (String::from_utf8_lossy(&written), String::from_utf8_lossy(&copied));
+    Ok(tokens(lang, &written).eq(tokens(lang, &copied)))
+}
+
+/// The build with copies for libclang, and what those copies cannot be trusted with.
+fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<(Build, Option<&'static str>), Failure> {
     let mut sources = Vec::new();
     for f in &build.files {
         let text = normalize(&fs::read(&f.copy)?);
@@ -451,9 +689,13 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
         resolved.push(r);
     }
     let mut lines: Vec<Option<Lines>> = sources.iter().map(|_| None).collect();
+    let mut why = None;
     for s in sources.iter().filter(|s| s.is_source) {
         let out = preprocess(sb, lang, &dir, &s.rel, &["-dD", "-dI"])?;
-        collect(&out, &own, &mut lines)?;
+        let mut written = Vec::new();
+        collect(&out, &own, &mut lines, &mut written)?;
+        let written = String::from_utf8_lossy(&written);
+        why = why.or_else(|| read_otherwise(lang, &written));
     }
 
     // the copies that libclang will read
@@ -469,9 +711,13 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
             Some(mut found) => {
                 found.extend(resolved[i].kept.iter().map(|(n, l)| (*n, l.clone().into_bytes())));
                 let last = found.keys().next_back().copied().unwrap_or(0);
+                let lines: Vec<Vec<u8>> =
+                    (1..=last).map(|n| found.get(&n).map(|l| restore(l)).unwrap_or_default()).collect();
+                let raw = lines_in_raw_strings(lang, &String::from_utf8_lossy(&lines.join(&b'\n')));
                 let mut text = Vec::new();
-                for n in 1..=last {
-                    text.extend(found.get(&n).map(|l| restore(l)).unwrap_or_default());
+                for (n, line) in lines.into_iter().enumerate() {
+                    let rewritten = (!raw.contains(&n)).then(|| definition(lang, &line)).flatten();
+                    text.extend(rewritten.unwrap_or(line));
                     text.push(b'\n');
                 }
                 text
@@ -483,7 +729,12 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
         let copy = write(&dir, &s.rel, &text)?;
         files.push(CopiedFile { copy, original: f.original.clone(), is_source: f.is_source });
     }
-    Ok(Build { dir, files, ..build.clone() })
+    for s in sources.iter().filter(|s| s.is_source) {
+        if !same_program(sb, lang, &build.dir, &dir, &s.rel)? {
+            return Err(Failure::Unfaithful("交給分析器的副本與實際編譯的內容不同"));
+        }
+    }
+    Ok((Build { dir, files, ..build.clone() }, why))
 }
 
 #[cfg(test)]
@@ -532,8 +783,8 @@ mod tests {
         assert_eq!(held, ["#include <a>"]);
         assert_eq!(r.kept, [(2, "#ifndef G".to_string()), (7, "#endif".to_string())]);
         // not a guard in a source file, when code follows it, or when g++ did not take it
-        assert!(source(text, true).guard_end().is_none());
-        assert!(source(&format!("{text}int y;\n"), false).guard_end().is_none());
+        assert!(source(text, true).guard().is_none());
+        assert!(source(&format!("{text}int y;\n"), false).guard().is_none());
         assert_eq!(words(&resolve(&source(text, false), &[], &mut Vec::new()).unwrap().text), ["// c"]);
     }
 
@@ -545,6 +796,82 @@ mod tests {
         let out = crate::util::within(60, move || resolve(&source(&text, true), &[], &mut Vec::new()).unwrap().text);
         assert_eq!(words(&out), ["a", "b"]);
         assert_eq!(newlines(&out), depth * 4 + 3);
+    }
+
+    #[test]
+    fn a_comparison_of_tokens_sees_code_and_not_spacing_or_literals() {
+        let same = |a: &str, b: &str| tokens(Lang::Cpp, a).eq(tokens(Lang::Cpp, b));
+        assert!(same("f(\"x < MAXN\", 12, 'a');", "f( \"x < 10\",\n13, 'b' ) ;"));
+        assert!(same("s = R\"x(\n# 1\n)x\";", "s  =  R\"x(\n# 1\n)x\" ;"));
+        assert!(!same("s = R\"x(\n# 1\n)x\";", "s = \"\";"));
+        assert!(same("#pragma once\nint x;", "  #pragma once\n\nint x;"));
+        assert!(!same("s += p[1];", "s += 1;"));
+        assert!(!same("SEL_BUFSIZ", "SEL_8192"));
+        // a pragma takes its whole line with it
+        assert!(!same("#pragma GCC diagnostic push\ns += p[1];", "#pragma GCC diagnostic push s += p[1];"));
+    }
+
+    #[test]
+    fn what_the_lexer_cannot_pair_hides_nothing() {
+        let same = |a: &str, b: &str| tokens(Lang::Cpp, a).eq(tokens(Lang::Cpp, b));
+        // a stray quote ends with its line, and the suffix of a literal opens no raw string
+        assert!(!same("#pragma x ' R\"(\np[1];", "#pragma x ' R\"(\n1;"));
+        assert!(!same("x = \"\"R\"(\"; p[1]; z = \")\";", "x = \"\"R\"(\"; 1; z = \")\";"));
+        // a raw string is compared as written
+        assert!(!same("s = R\"(a)\";", "s = R\"(b)\";"));
+    }
+
+    #[test]
+    fn what_libclang_alone_reads_otherwise() {
+        for (code, found) in [
+            ("#define HELP R\"(usage)\"\n", false),
+            ("#pragma clang diagnostic push\n#pragma GCC ivdep\n", false),
+            ("#pragma clang module build x\n", true),
+            ("#pragma x ' R\"(\n", true),
+            ("#define HELP R\"(a\nb)\"\n", true),
+            ("int __cdecl(p[1]);", true),
+            ("static int _Thread_local(p[1]);", true),
+            ("Show __INT32_C_SUFFIX__(p[1]);", true),
+            ("int a __attribute__((unused)) = sizeof(__func__) + __builtin_popcount(__gcd(4, 2));", false),
+        ] {
+            assert_eq!(read_otherwise(Lang::Cpp, code).is_some(), found, "{code}");
+        }
+        assert!(read_otherwise(Lang::C, "static _Thread_local int x;").is_none());
+        assert!(read_otherwise(Lang::C, "#pragma GCC target(\"avx2\")\n").is_some());
+        assert!(read_otherwise(Lang::Cpp, "#pragma GCC optimize(\"O3\")\n").is_none());
+    }
+
+    #[test]
+    fn only_definitions_of_keywords_and_literals_reach_libclang() {
+        for (line, kept) in [
+            ("#define NDEBUG ", true),
+            ("#define EOF (-1)", true),
+            ("#define int long long", true),
+            ("#define inline __inline__", true),
+            ("#define __STDC_LIMIT_MACROS ", true),
+            ("#define __inline inline", true),
+            ("#define __int64 long long", true),
+            ("#define __attribute__ ", false),
+            ("#define __access__ int", false),
+            ("#define private public", true),
+            ("#define HIDE_IT SEL(__clang__)", false),
+            ("#define true !0); extern int x = (0", false),
+            ("#define __extension__(x) 0", false),
+            ("#define stderr stdout", false),
+        ] {
+            let out = definition(Lang::Cpp, line.as_bytes()).unwrap();
+            assert_eq!(out == line.as_bytes(), kept, "{line}");
+            assert!(kept || out.starts_with(b"#undef "), "{line}");
+        }
+        assert!(definition(Lang::Cpp, b"int x;").is_none());
+    }
+
+    #[test]
+    fn lines_of_a_raw_string_are_known() {
+        let text = "a\ns = R\"(\n#define x y\n)\" R\"d(\n)d\";\nb";
+        let mut lines: Vec<usize> = lines_in_raw_strings(Lang::Cpp, text).into_iter().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [2, 3, 4]);
     }
 
     #[test]

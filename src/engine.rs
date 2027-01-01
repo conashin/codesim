@@ -3,7 +3,6 @@
 use crate::ast::{self, AstFeatures, Tree};
 use crate::astworker;
 use crate::binsim::{opcode_grams, parse_objdump, OBJDUMP};
-use crate::directives::PASTERS;
 use crate::lang::{discover, discover_base, discover_tests, normalize_output, Lang, Submission, TestCase};
 use crate::lint::{self, Diag, LintTools};
 use crate::pdg::{self, PdgFeatures};
@@ -872,10 +871,7 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             };
             let mut notes = Vec::new();
             // with the common code gone, a tree that may not be what g++ compiles could hide a copy
-            // libclang can also miss a body that a system macro pastes together, and reports nothing
-            let doubtful = base.is_some()
-                && (built.ast_input.as_ref().is_some_and(|a| a.unverified.is_some())
-                    || profile.toks.iter().any(|t| PASTERS.contains(&t.text.as_str())));
+            let doubtful = base.is_some() && built.ast_input.as_ref().is_some_and(|a| a.unverified.is_some());
             // a parser that crashed or gave up leaves nothing to compare, which the pairs say
             if partial {
                 notes.push("AST 不完整：AST 與 PDG 只在會提高分數時計入".to_string());

@@ -14,7 +14,7 @@ fn guarded(pre: &str, cond: &str) -> String {
 
 /// Write the submissions, run the static analysis and return the JSON summary.
 /// None = libclang is missing; CI sets `CODESIM_REQUIRE_TOOLS` so it cannot happen there.
-fn analyse(name: &str, files: &[(&str, String)]) -> Option<Value> {
+fn analyse<T: AsRef<[u8]>>(name: &str, files: &[(&str, T)]) -> Option<Value> {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     for (rel, code) in files {
@@ -315,4 +315,360 @@ fn an_initialised_variable_length_array_costs_nothing() {
     let pair = v["pairs"].as_array().unwrap().iter().find(|p| p["a"] == "a" && p["b"] == "b").unwrap();
     assert_eq!(pair["static_metrics"]["ast_path"], 1.0, "{pair}");
     assert!(!pair["notes"].to_string().contains("AST"), "{pair}");
+}
+
+/// Spellings that make the directive scanner read something else than g++ does. Each one once got
+/// the subscript in `hidden` past R01 with a pass and no warning.
+#[test]
+fn a_scanner_that_disagrees_with_g_plus_plus_never_yields_a_pass() {
+    let main = "#include <cstdio>\nint hidden(int *p);\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n";
+    let body = "int hidden(int *p) { return p[1]; }\n";
+    let after = |lines: &str| format!("{main}{lines}\n{body}");
+    // `lines` ends inside a conditional that the text after `body` closes, out of g++'s sight
+    let after_open = |lines: &str| format!("{main}{lines}\n{body}/* )\"\n#endif\n// */\n");
+    // g++ sees `??'` as `^`; read as `?`, `?`, `'` it hides the `/*` behind it
+    let open = "int one = 1 ??' '\"'; /*";
+    let cases = [
+        ("nul.cpp", after("#\0line 100 \"elsewhere.h\"")),
+        ("nul_splice.cpp", after("#\\\0\nline 100 \"elsewhere.h\"")),
+        ("header.cpp", format!("{main}#if 0\n#include </*>\n#endif\n{body}#if 0\n*/\n#endif\n")),
+        ("has_include.cpp", format!("{main}#if __has_include(</*>)\n#endif\n{body}#if 0\n*/\n#endif\n")),
+        ("trigraph.cpp", format!("{main}{open}\n#if 0\n*/\n{body}{}\n#endif\n*/\n", open.replace("one", "two"))),
+        ("suffix.cpp", after("#if 0\n\"\"R\"(\n#endif\n#line 100 \"elsewhere.h\"\n#if 0\n)\"\n#endif")),
+        // a header name only if g++ runs the line; in a skipped one `/*` opens a comment
+        ("dependency.cpp", after_open("#if 0\n#pragma GCC dependency </*>\nR\"( */\n#endif")),
+        ("unrun.cpp", after_open("#if 0\n#if __has_include(</*>)\nR\"( */\n#endif\n#endif")),
+        ("unrun_elif.cpp", after_open("#if 1\n#elif __has_include(</*>)\nR\"( */\n#endif")),
+        ("alias.cpp", format!("{main}#define HI __has_include\n#if HI(</*>)\n#endif\n{body}#if 1 /* */\n#endif\n")),
+        // a `#` at the start of a line inside a raw string is no directive
+        (
+            "raw_hash.cpp",
+            format!(
+                "{main}#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n\
+#define HIDE_IT SEL(__clang__)\nconst char *banner = R\"(\n#)\"; int hidden(int *p) {{ return __CONCAT(HIDE_, IT); }}\n"
+            ),
+        ),
+        // pass 2 expands `N` where g++ pastes it as written
+        ("own_arg.cpp", format!("{main}#include <cstdint>\n#define N 5\n#define NL p[1]\nint hidden(int *p) {{ return INT64_C(N); }}\n")),
+        (
+            "alias_paste.cpp",
+            format!("{main}#include <cstdint>\n#define N 1\n#define N2 p[1]\n#define N_2 0\n#define P __CONCAT\nint hidden(int *p) {{ return P(N, 2); }}\n"),
+        ),
+        (
+            "pasted.cpp",
+            format!(
+                "{main}#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n\
+#define HIDE_IT SEL(__clang__)\nint hidden(int *p) {{ return __CONCAT(HIDE_, IT); }}\n"
+            ),
+        ),
+    ];
+    let Some(v) = analyse("scanner", &cases) else { return };
+    let passed: Vec<_> = cases
+        .iter()
+        .map(|(file, _)| file.trim_end_matches(".cpp"))
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+#[test]
+fn a_system_macro_that_pastes_digits_keeps_the_verdict() {
+    let constant =
+        "#include <cstdio>\n#include <cstdint>\nint main() { printf(\"%lld\\n\", (long long)INT64_C(5)); return 0; }\n";
+    let other = "#include <cstdio>\nint main() { puts(\"x\"); return 0; }\n";
+    let Some(v) = analyse("digits", &[("constant.cpp", constant.to_string()), ("other.cpp", other.to_string())]) else {
+        return;
+    };
+    assert_eq!(r01(&v, "constant"), ("通過", ""));
+}
+
+/// Each of these once gave libclang a copy that was not the program g++ compiles, and R01 passed.
+#[test]
+fn a_copy_that_differs_from_what_g_plus_plus_compiles_never_yields_a_pass() {
+    let main = "#include <cstdio>\nint hidden(int *p);\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n";
+    let body = "int hidden(int *p) { return p[1]; }\n";
+    let bytes = |parts: &[&[u8]]| parts.concat();
+    let main_with = |pre: &str, stmt: &str| {
+        format!("#include <cstdio>\n{pre}int main() {{ int p[2] = {{0, 1}}; int s = 0;\n{stmt}\n  printf(\"%d\\n\", s); return 0; }}\n")
+    };
+    let cat = "#define CAT(a, b) a##b\n#define XCAT(a, b) CAT(a, b)\n";
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // g++ reads a header name for the whole of an `#include` line, without escapes
+        ("include_extra.cpp", format!("{main}#include <cstdio> </*>\n{body}/* */\n").into()),
+        (
+            "include_escape.cpp",
+            format!("{main}#if 0\n#include \"\\\" /*\nR\"( */\n#endif\n{body}/* )\"\n#endif\n// */\n").into(),
+        ),
+        // where a word ends
+        (
+            "bad_utf8.cpp",
+            bytes(&[
+                main.as_bytes(),
+                b"#if 0\n\x80R\"(\n#if 0\n)\"\n#endif\n",
+                body.as_bytes(),
+                b"#if 0\n\x80R\"(\n#endif\n)\"\n#endif\n",
+            ]),
+        ),
+        ("else_byte.cpp", bytes(&[main.as_bytes(), b"#if 0\n#else\xa0\n", body.as_bytes(), b"#endif\n"])),
+        (
+            "endif_ucn.cpp",
+            format!("{main}#if 0\n#if\\u00e9 0\n#else\n{body}#if 0\n#endif\\u00e9\n#endif\n#endif\n").into(),
+        ),
+        // output of g++ that looks like it belongs to another file
+        (
+            "plus_marker.cpp",
+            format!("{main}const char *s = R\"(\n# +1 \"x.h\" 1\n)\"; {} const char *t = R\"(\n# +8 \"plus_marker.cpp\" 2\n)\";\n", body.trim_end()).into(),
+        ),
+        ("pragma.cpp", main_with("", "  _Pragma(\"GCC diagnostic push\") s += p[1];").into()),
+        (
+            "pragma_macro.cpp",
+            main_with("#define S(x) _Pragma(\"GCC diagnostic push\") x\n", "  S(s += p[1];)").into(),
+        ),
+        // what g++ has expanded once must not be expanded again
+        (
+            "painted.c",
+            "#include <stdio.h>\nstatic void f(int v) { (void)v; }\n#define f(x) f\nint main(void) { int p[2] = {0, 1}; int s = 0;\n  f(0)(s += p[1]);\n  printf(\"%d\\n\", s); return 0; }\n".into(),
+        ),
+        (
+            "system_argument.cpp",
+            main_with(&format!("{cat}#define SEL_BUFSIZ 0\n#define SEL_8192 p[1]\n"), "  s += XCAT(SEL_, BUFSIZ);").into(),
+        ),
+        (
+            "counter.cpp",
+            main_with(
+                &format!("{cat}#define SEL_0 0\n#define SEL_1 p[1]\n#if __COUNTER__ > 100\n#endif\n"),
+                "  s += XCAT(SEL_, __COUNTER__);",
+            )
+            .into(),
+        ),
+        // include guards that do more than guard
+        ("guard_value/main.cpp", main_with("int U_H = 0;\n#include \"u.h\"\n", "  s += U_H;").into()),
+        ("guard_value/u.h", "#ifndef U_H\n#define U_H p[1]\n#endif\n".into()),
+        (
+            "guard_twice/main.cpp",
+            main_with(
+                "",
+                "#define SLOT s += 0;\n#include \"b.h\"\n#undef B_H\n#undef SLOT\n#define SLOT s += p[1];\n#include \"b.h\"",
+            )
+            .into(),
+        ),
+        ("guard_twice/b.h", "#ifndef B_H\n#define B_H\nSLOT\n#endif\n".into()),
+        // a conditional that only one translation unit takes
+        ("one_unit/h.h", "#ifdef MAIN_TU\n#define HIDE(x) 0\n#endif\n".into()),
+        (
+            "one_unit/main.cpp",
+            "#define MAIN_TU\n#include <cstdio>\n#include \"h.h\"\nint get(int *p);\nint main() { int p[2] = {0, 1}; printf(\"%d\\n\", get(p)); return HIDE(0); }\n".into(),
+        ),
+        (
+            "one_unit/util.cpp",
+            "static int HIDE(int v) { return v; }\n#include \"h.h\"\nint get(int *p) { return HIDE(p[1]); }\n".into(),
+        ),
+    ];
+    let Some(v) = analyse("roundtrip", &cases) else { return };
+    let mut subs: Vec<&str> = cases.iter().map(|(f, _)| f.split(['/', '.']).next().unwrap()).collect();
+    subs.dedup();
+    let passed: Vec<_> = subs
+        .iter()
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][**sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][*sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+/// Ordinary ways to use the preprocessor, which the comparison with g++ must not take for a difference.
+#[test]
+fn ordinary_use_of_the_preprocessor_keeps_the_verdict() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "contest.cpp",
+            "#include <bits/stdc++.h>\nusing namespace std;\n#define int long long\n#define rep(i, n) for (int i = 0; i < (n); ++i)\n\
+#define all(x) (x).begin(), (x).end()\n#define endl '\\n'\n#define MAXN 100\n#define DEBUG(x) cerr << #x << \"=\" << x << endl\n\
+signed main() {\n  vector<int> v(3, 1);\n  sort(all(v));\n  int total = 0;\n  rep(i, 3) { total += v.at(i); }\n  assert(total <= MAXN && total != INT_MAX);\n\
+  DEBUG(total);\n  cout << total << ' ' << INT64_C(5) << ' ' << __LINE__ << ' ' << __DATE__ << __TIME__ << __FILE__ << endl;\n}\n",
+        ),
+        (
+            "spread.cpp",
+            "#include <cassert>\n#include <cstdio>\n#define private public\n#include <string>\n#define CHECK(c) \\\n    do { assert(c); } while (0)\n\
+#define TWICE(a, b) a; b\n#pragma GCC optimize(\"O2\")\n_Pragma(\"GCC diagnostic ignored \\\"-Wunused\\\"\")\n\
+int main() {\n    int 數量 = 2;\n    CHECK(數量 > 0);\n    TWICE(assert(數量 > 1),\n          assert(__LINE__ > 0));\n    std::string s = \"中文\" \"字串\";\n    printf(\"%s %d\\n\", s.c_str(), 數量);\n}\n",
+        ),
+        (
+            "plain.c",
+            "#include <stdio.h>\n#include <stdlib.h>\n#include <stdbool.h>\n#include <limits.h>\n#include <math.h>\n#include <assert.h>\n\
+#define SQUARE(x) ((x) * (x))\n#define STR(x) #x\n#define XSTR(x) STR(x)\nint main(void) {\n  bool ok = true;\n  int *n = NULL;\n\
+  assert(SQUARE(3) == 9 && !isnan(1.0));\n  fprintf(stderr, \"%s %d %d %p\\n\", XSTR(INT_MAX), ok, EXIT_SUCCESS, (void *)n);\n  return 0;\n}\n",
+        ),
+        ("multi/u.h", "#ifndef U_H\n#define U_H\n#define LIMIT 10\nint twice(int x);\n#endif\n"),
+        ("multi/u.cpp", "#include \"u.h\"\n#include \"u.h\"\nint twice(int x) { return x < LIMIT ? 2 * x : x; }\n"),
+        ("multi/main.cpp", "#include <cstdio>\n#include \"u.h\"\nint main() { printf(\"%d\\n\", twice(LIMIT - 1)); return 0; }\n"),
+    ];
+    let Some(v) = analyse("ordinary", &cases) else { return };
+    for sub in ["contest", "spread", "plain", "multi"] {
+        assert_eq!((v["submissions"][sub]["build_ok"].as_bool(), r01(&v, sub)), (Some(true), ("通過", "")), "{sub}");
+    }
+}
+
+/// What the comparison with g++ cannot see, and what once blinded it.
+#[test]
+fn what_libclang_alone_reads_otherwise_never_yields_a_pass() {
+    let main = "#include <cstdio>\nint hidden(int *p);\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n";
+    let body = "int hidden(int *p) { return p[1]; }\n";
+    let main_with = |pre: &str, stmt: &str| {
+        format!("#include <cstdio>\n{pre}int main() {{ int p[2] = {{0, 1}}; int s = 0;\n{stmt}\n  printf(\"%d\\n\", s); return 0; }}\n")
+    };
+    let select = "#define CAT(a, b) a##b\n#define XCAT(a, b) CAT(a, b)\n#define SEL_BUFSIZ 0\n#define SEL_8192 p[1]\n";
+    let show = "struct Show { Show(int v = -1) { if (v >= 0) printf(\"%d\\n\", v); } };\n";
+    let cases: Vec<(&str, String)> = vec![
+        // a raw string that only a careless reader of the output sees
+        ("stray_quote.cpp", main_with(&format!("#pragma x ' R\"(\n{select}"), "  s += XCAT(SEL_, BUFSIZ);")),
+        // g++ ignores these, libclang does not
+        ("module.cpp", format!("{main}#pragma clang module build x\n{body}#pragma clang module endbuild\n")),
+        ("convention.cpp", main_with(show, "  { Show __cdecl(p[1]); }")),
+        ("nullability.cpp", main_with("", "  int *r[2] = {p, p};\n  { static int *_Nonnull(r[1]); }")),
+        ("segment.cpp", main_with("", "  { static int __seg_gs(p[1]); }")),
+        // a reserved name, as clang's own expansion of a system macro uses it
+        (
+            "reserved.c",
+            "#include <stdio.h>\n#include <tgmath.h>\n#define __extension__(x) 0\nint main(void) { double a[2] = {1, 2}; double *p = a;\n  double d = floor(p[1]); printf(\"%f\\n\", d); return 0; }\n".into(),
+        ),
+        // the function is written here and expanded inside a system header
+        (
+            "in_header.c",
+            "int hidden(int *p);\n#define fseek(a, b, c) fseek_(a, b, c); int hidden(int *p) { return p[1]; } extern int other_(a, b, c)\n#include <stdio.h>\nint main(void) { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n".into(),
+        ),
+        // the pragma changes which macros the compiler has, but not in -E
+        (
+            "target.c",
+            "#include <stdio.h>\n#pragma GCC target(\"avx2\")\n#ifdef __AVX2__\nint hidden(int *p) { return p[1]; }\n#else\nint hidden(int *p) { return *(p + 1); }\n#endif\nint main(void) { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n".into(),
+        ),
+    ];
+    let Some(v) = analyse("libclang", &cases) else { return };
+    let passed: Vec<_> = cases
+        .iter()
+        .map(|(file, _)| file.split('.').next().unwrap())
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][*sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+/// Macros that wrap their own name, guards with something in front, `_Pragma` from a macro: all of it
+/// is ordinary, and the copies must not differ from the submission for it.
+#[test]
+fn ordinary_macros_and_headers_are_not_taken_for_a_difference() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "wrap.cpp",
+            "#include <cmath>\n#include <cstdio>\n#include <cstdlib>\n#include <iomanip>\n#include <iostream>\nusing namespace std;\n\
+#define printf(...) (printf(__VA_ARGS__), fflush(stdout))\n#define sqrt(x) sqrt((double)(x))\n#define cout cout << fixed << setprecision(2)\n\
+#define free(q) (free(q), (q) = NULL)\nint main() {\n  void *m = malloc(4); free(m);\n  printf(\"%.0f\\n\", sqrt(16));\n  cout << 1.5 << endl;\n}\n",
+        ),
+        (
+            "pragmas.cpp",
+            "#include <cstdio>\n#define IVDEP _Pragma(\"GCC ivdep\")\n#define OFF _Pragma(\"GCC diagnostic push\") _Pragma(\"GCC diagnostic ignored \\\"-Wunused\\\"\")\n\
+#define ON _Pragma(\"GCC diagnostic pop\")\nOFF\nint main() { int s = 0;\n  IVDEP for (int i = 0; i < 8; ++i) s += i;\n  printf(\"%d\\n\", s); return 0; }\nON\n",
+        ),
+        (
+            "reserved_ok.cpp",
+            "#define _CRT_SECURE_NO_WARNINGS\n#define _USE_MATH_DEFINES\n#define _GNU_SOURCE 1\n#define __int64 long long\n\
+#include <cstdio>\nint main() { __int64 v = 1; const char *s = R\"x(a\n# b ' \" )\nc)x\"; printf(\"%lld %s\\n\", v, s); }\n",
+        ),
+        (
+            "crlf.cpp",
+            "#include <cstdio>\r\n#define N 2\r\nint main() {\r\n  const char *s = R\"(a\r\n\r\n#pragma b\r\n)\"; int n = N; printf(\"%s%d\\n\", s, n);\r\n}\r\n",
+        ),
+        ("late/u.h", "#include <cstddef>\nusing size_type_ = unsigned long;\n#ifndef U_H\n#define U_H\nint f(int x);\n#endif\n"),
+        ("late/v.h", "#pragma once\n#include \"u.h\"\nint g(int x);\n"),
+        (
+            "late/main.cpp",
+            "#include <cstdio>\n#include \"u.h\"\n#include \"v.h\"\nint f(int x) { return x; }\nint g(int x) { return x; }\nint main() { printf(\"%d\\n\", f(g(1))); return 0; }\n",
+        ),
+    ];
+    let Some(v) = analyse("wrappers", &cases) else { return };
+    let changed: Vec<_> = ["wrap", "pragmas", "reserved_ok", "crlf", "late"]
+        .iter()
+        .map(|sub| (sub, v["submissions"][*sub]["build_ok"].as_bool(), r01(&v, sub)))
+        .filter(|(_, ok, r)| (*ok, *r) != (Some(true), ("通過", "")))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+}
+
+/// A system macro, whichever it is, that leads libclang back into the submission's macros.
+#[test]
+fn a_system_macro_never_brings_the_submissions_macros_back() {
+    let select = "#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n#define HIDE_IT SEL(__clang__)\n";
+    let main_with = |pre: &str, line: &str| {
+        format!("#include <stdio.h>\n{pre}int main() {{ int p[2] = {{0, 1}}; int s = 0;\n  {line}\n  printf(\"%d\\n\", s); return 0; }}\n")
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // `true` is expanded from inside `__THROW`, where no record of it is made
+        (
+            "nested.cpp",
+            "#include <cstdio>\n#define CAT2(a, b) a##b\n#define CAT(a, b) CAT2(a, b)\n\
+#define true !0); int CAT(hidden_, __COUNTER__)(int *p) { return p[1]; } extern void CAT(d_, __COUNTER__)(int = 0\n\
+#include <ctype.h>\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden_0(a) + *a); return 0; }\n"
+                .into(),
+        ),
+        // a pasting macro that no list names
+        ("unlisted.cpp", main_with(&format!("#include <linux/const.h>\n{select}"), "s += _AC(HIDE_, IT);")),
+        // clang predefines it as nothing, so the name vanishes and `p[1]` reads as a declarator
+        (
+            "predefined.cpp",
+            main_with(
+                "struct Show { Show(int v = -1) { if (v >= 0) printf(\"%d\\n\", v); } };\n",
+                "{ Show __INT32_C_SUFFIX__(p[1]); }",
+            ),
+        ),
+        // a system macro that is empty for clang and keeps its argument for g++ without `__attribute__`
+        ("emptied.cpp", main_with("#define __attribute__\n#define __access__\n", "__attr_access((s += p[1]));")),
+        ("alignas.cpp", main_with("", "int _Alignas((s += p[1], 8));")),
+        ("thread_local.cpp", main_with("", "{ static int _Thread_local(p[1]); }")),
+        ("module_private.cpp", main_with("", "{ static int __module_private__(p[1]); }")),
+    ];
+    let Some(v) = analyse("sysback", &cases) else { return };
+    let passed: Vec<_> = cases
+        .iter()
+        .map(|(file, _)| file.split('.').next().unwrap())
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][*sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+#[test]
+fn harmless_definitions_keep_the_verdict() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "raw_macro.cpp",
+            "#include <cstdio>\n#define HELP R\"(usage: a 'b')\"\n#define DIGITS u8R\"(\\d+)\"\nint main() { puts(HELP); }\n",
+        ),
+        // lines of a raw string that look like directives are part of its text
+        (
+            "raw_lines.cpp",
+            "#include <cstdio>\nint main() {\n  const char *art = R\"(\n#define not a directive\n)\"; puts(art); puts(R\"x(a\n#define b(c) d)x\");\n}\n",
+        ),
+        (
+            "gnu_words.cpp",
+            "#define inline __inline__\n#define _GNU_SOURCE\n#define __STDC_LIMIT_MACROS\n#include <cstdint>\n#include <cstdio>\n\
+inline int one() __attribute__((unused));\nint one() { return 1; }\nint main() { printf(\"%d %s %s\\n\", one(), __func__, __PRETTY_FUNCTION__); }\n",
+        ),
+        (
+            "ctype.c",
+            "#include <stdio.h>\n#include <ctype.h>\n#define tolower(c) tolower((unsigned char)(c))\n#define toupper(c) toupper((unsigned char)(c))\n\
+int main(void) { char ch = 'A'; putchar(tolower(ch)); putchar(toupper(ch)); return 0; }\n",
+        ),
+        (
+            "portable.cpp",
+            "#define __declspec(x)\n#define _ASSERT(x)\n#define __inline inline\n#define _FOR(i, n) for (int i = 0; i < (n); ++i)\n\
+#define EOF (-1)\n#include <cstdio>\n__declspec(dllexport) __inline int f() { return 1; }\nint main() { _FOR(i, 3) { printf(\"%d\\n\", f()); _ASSERT(i); } }\n",
+        ),
+    ];
+    let Some(v) = analyse("harmless", &cases) else { return };
+    let changed: Vec<_> = ["raw_macro", "raw_lines", "gnu_words", "ctype", "portable"]
+        .iter()
+        .map(|sub| (sub, v["submissions"][*sub]["build_ok"].as_bool(), r01(&v, sub)))
+        .filter(|(_, ok, r)| (*ok, *r) != (Some(true), ("通過", "")))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
 }
