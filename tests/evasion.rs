@@ -593,3 +593,67 @@ fn ordinary_macros_and_headers_are_not_taken_for_a_difference() {
         .collect();
     assert!(changed.is_empty(), "{changed:#?}");
 }
+
+/// A system macro, whichever it is, that leads libclang back into the submission's macros.
+#[test]
+fn a_system_macro_never_brings_the_submissions_macros_back() {
+    let select = "#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n#define HIDE_IT SEL(__clang__)\n";
+    let main_with = |pre: &str, line: &str| {
+        format!("#include <stdio.h>\n{pre}int main() {{ int p[2] = {{0, 1}}; int s = 0;\n  {line}\n  printf(\"%d\\n\", s); return 0; }}\n")
+    };
+    let cases: Vec<(&str, String)> = vec![
+        // `true` is expanded from inside `__THROW`, where no record of it is made
+        (
+            "nested.cpp",
+            "#include <cstdio>\n#define CAT2(a, b) a##b\n#define CAT(a, b) CAT2(a, b)\n\
+#define true !0); int CAT(hidden_, __COUNTER__)(int *p) { return p[1]; } extern void CAT(d_, __COUNTER__)(int = 0\n\
+#include <ctype.h>\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden_0(a) + *a); return 0; }\n"
+                .into(),
+        ),
+        // a pasting macro that no list names
+        ("unlisted.cpp", main_with(&format!("#include <linux/const.h>\n{select}"), "s += _AC(HIDE_, IT);")),
+        ("alignas.cpp", main_with("", "int _Alignas((s += p[1], 8));")),
+        ("thread_local.cpp", main_with("", "{ static int _Thread_local(p[1]); }")),
+        ("module_private.cpp", main_with("", "{ static int __module_private__(p[1]); }")),
+    ];
+    let Some(v) = analyse("sysback", &cases) else { return };
+    let passed: Vec<_> = cases
+        .iter()
+        .map(|(file, _)| file.split('.').next().unwrap())
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][*sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+#[test]
+fn harmless_definitions_keep_the_verdict() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "raw_macro.cpp",
+            "#include <cstdio>\n#define HELP R\"(usage: a 'b')\"\n#define DIGITS u8R\"(\\d+)\"\nint main() { puts(HELP); }\n",
+        ),
+        // lines of a raw string that look like directives are part of its text
+        (
+            "raw_lines.cpp",
+            "#include <cstdio>\nint main() {\n  const char *art = R\"(\n#define not a directive\n)\"; puts(art); puts(R\"x(a\n#define b(c) d)x\");\n}\n",
+        ),
+        (
+            "ctype.c",
+            "#include <stdio.h>\n#include <ctype.h>\n#define tolower(c) tolower((unsigned char)(c))\n#define toupper(c) toupper((unsigned char)(c))\n\
+int main(void) { char ch = 'A'; putchar(tolower(ch)); putchar(toupper(ch)); return 0; }\n",
+        ),
+        (
+            "portable.cpp",
+            "#define __declspec(x)\n#define _ASSERT(x)\n#define __inline inline\n#define _FOR(i, n) for (int i = 0; i < (n); ++i)\n\
+#define EOF (-1)\n#include <cstdio>\n__declspec(dllexport) __inline int f() { return 1; }\nint main() { _FOR(i, 3) { printf(\"%d\\n\", f()); _ASSERT(i); } }\n",
+        ),
+    ];
+    let Some(v) = analyse("harmless", &cases) else { return };
+    let changed: Vec<_> = ["raw_macro", "raw_lines", "ctype", "portable"]
+        .iter()
+        .map(|sub| (sub, v["submissions"][*sub]["build_ok"].as_bool(), r01(&v, sub)))
+        .filter(|(_, ok, r)| (*ok, *r) != (Some(true), ("通過", "")))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+}

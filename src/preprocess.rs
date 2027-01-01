@@ -3,14 +3,15 @@
 //!
 //! 1. every conditional branch gets a marker `#pragma`, and g++ -E says which ones are live;
 //! 2. with dead branches and conditionals blanked and the system `#include`s set aside, g++ -E
-//!    expands the submission's own macros. System macros stay for libclang to expand.
+//!    expands the submission's own macros. System macros stay for libclang to expand, and of the
+//!    submission's definitions only those of keywords and literals reach it.
 //!
 //! The copies are then preprocessed in full and compared with the preprocessed submission: a difference
 //! means that libclang would not see the program that is compiled.
 //!
 //! g++ only ever runs through the sandbox tool runner, and only the lines that belong to the
 //! submission's own files are taken from its output.
-use crate::directives::{normalize, scan, Directive, PASTERS};
+use crate::directives::{normalize, scan, Directive};
 use crate::lang::Lang;
 use crate::sandbox::{read_untrusted, Build, CopiedFile, Sandbox};
 use regex::Regex;
@@ -111,37 +112,8 @@ fn tokens(lang: Lang, text: &str) -> impl Iterator<Item = (&str, bool)> {
     })
 }
 
-/// A system macro that pastes is left for libclang to expand, with clang's predefines, so a name it puts
-/// together can stand for something else than for g++. Digits alone, as in `INT64_C(5)`, name nothing; any
-/// other use of such a macro, an alias of it included, counts.
-fn pastes_a_name(lang: Lang, text: &str) -> bool {
-    // `armed`: the last token was a pasting macro; `depth`: parentheses open in its arguments
-    let (mut armed, mut depth) = (false, 0usize);
-    for (t, _) in tokens(lang, text).filter(|t| !t.1) {
-        let word = !t.contains(['"', '\'']) && t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
-        if depth > 0 {
-            if word {
-                return true;
-            }
-            match t {
-                "(" => depth += 1,
-                ")" => depth -= 1,
-                _ => {}
-            }
-        } else if armed {
-            if t != "(" {
-                return true;
-            }
-            (armed, depth) = (false, 1);
-        } else {
-            armed = word && PASTERS.contains(&t);
-        }
-    }
-    armed
-}
-
 /// Keywords and predefined macros of clang that g++ takes for ordinary names.
-const CLANG_ONLY: [&str; 14] = [
+const CLANG_ONLY: [&str; 15] = [
     "__cdecl",
     "__stdcall",
     "__fastcall",
@@ -150,6 +122,7 @@ const CLANG_ONLY: [&str; 14] = [
     "__regcall",
     "__pascal",
     "__private_extern__",
+    "__module_private__",
     "_Nonnull",
     "_Nullable",
     "_Nullable_result",
@@ -158,13 +131,17 @@ const CLANG_ONLY: [&str; 14] = [
     "__seg_fs",
 ];
 
+/// C11 keywords that g++ takes for ordinary names in C++.
+const C_ONLY: [&str; 7] =
+    ["_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local"];
+
 /// Why libclang, or the comparison with g++, may take the submission's lines of pass-2 output for other
 /// code than g++ does.
 fn read_otherwise(lang: Lang, text: &str) -> Option<&'static str> {
     let mut directive: Vec<&str> = Vec::new();
     for (t, in_directive) in tokens(lang, text) {
         if !in_directive {
-            if CLANG_ONLY.contains(&t) {
+            if CLANG_ONLY.contains(&t) || (lang == Lang::Cpp && C_ONLY.contains(&t)) {
                 return Some("使用 clang 另有意義的名稱");
             }
         } else if t != "\n" {
@@ -182,38 +159,55 @@ fn read_otherwise(lang: Lang, text: &str) -> Option<&'static str> {
 
 /// The tokens of one `#` line.
 fn directive_read_otherwise(lang: Lang, line: &[&str]) -> Option<&'static str> {
-    if line.iter().any(|t| t.contains("R\"")) {
-        return Some("指示詞中含 raw string");
+    // a complete literal on its line is read the same by everyone; anything else may not be
+    let half_raw =
+        |t: &&str| t.contains("R\"") && (t.contains('\n') || t.starts_with(['"', '\'']) || !t.ends_with('"'));
+    if line.iter().any(half_raw) {
+        return Some("指示詞中含不完整的 raw string");
     }
     match *line {
         ["#", "pragma", "clang", "module" | "__debug", ..] => Some("含 clang 專用的 pragma"),
         // they change which macros gcc has, but not under -E
         ["#", "pragma", "GCC", "target" | "optimize", ..] if lang == Lang::C => Some("含改變編譯器巨集的 pragma"),
-        // clang's headers may use it where GCC's do not
-        ["#", "define", name, ref body @ ..] if reserved(name) && !harmless(body) => Some("重新定義保留名稱"),
         _ => None,
     }
 }
 
-fn reserved(name: &str) -> bool {
-    name.strip_prefix('_').is_some_and(|rest| rest.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()))
+const KEYWORDS: &str = "alignas alignof asm auto bool break case catch char char16_t char32_t class const \
+constexpr const_cast continue decltype default delete do double dynamic_cast else enum explicit export \
+extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator \
+private protected public register reinterpret_cast restrict return short signed sizeof static \
+static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename \
+union unsigned using virtual void volatile wchar_t while _Bool";
+
+/// The lines, counted from 0, that begin inside a raw string.
+fn lines_in_raw_strings(lang: Lang, text: &str) -> HashSet<usize> {
+    let mut inside = HashSet::new();
+    let (mut line, mut done) = (0, 0);
+    for (t, _) in tokens(lang, text).filter(|(t, _)| *t != "\n" && t.contains('\n')) {
+        // only a raw string spans lines, and it is yielded as the slice of `text` that it is
+        let at = t.as_ptr() as usize - text.as_ptr() as usize;
+        line += text[done..at].matches('\n').count();
+        done = at;
+        inside.extend((1..=t.matches('\n').count()).map(|k| line + k));
+    }
+    inside
 }
 
-/// A macro body that is empty, a number or the name of a built-in type.
-fn harmless(body: &[&str]) -> bool {
-    body.iter()
-        .all(|t| matches!(*t, "0" | "long" | "int" | "short" | "char" | "unsigned" | "signed" | "double" | "float"))
-}
-
-/// A `#define` whose body names the macro itself: g++ has expanded it once, and kept in the copy it would
-/// be expanded a second time.
-fn names_itself(line: &[u8]) -> bool {
+/// A `#define` line of pass-2 output as the copy for libclang gets it. The system headers may test what
+/// the submission defines, so a macro that stands for keywords and literals stays. Any other is taken
+/// away: g++ has expanded it wherever it is used, and libclang must not expand it anywhere else, such as
+/// in a system macro or header. Should that change what the copy means, the comparison with g++ sees it.
+fn definition(lang: Lang, line: &[u8]) -> Option<Vec<u8>> {
     static DEFINE: OnceLock<Regex> = OnceLock::new();
-    let define = DEFINE.get_or_init(|| Regex::new(r"^\s*#\s*define\s+(\w+)(?:\([^)]*\))?(.*)$").unwrap());
-    let line = String::from_utf8_lossy(line);
-    define
-        .captures(&line)
-        .is_some_and(|c| c[2].split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|word| word == &c[1]))
+    let define = DEFINE.get_or_init(|| Regex::new(r"^#define ([^\s(]+)(\(?)(.*)$").unwrap());
+    let text = String::from_utf8_lossy(line);
+    let found = define.captures(&text)?;
+    let words = found[2].is_empty()
+        && tokens(lang, &found[3]).all(|(t, _)| {
+            matches!(t, "\"\"" | "0" | "(" | ")" | "-" | "+") || KEYWORDS.split_whitespace().any(|k| k == t)
+        });
+    Some(if words { line.to_vec() } else { format!("#undef {}", &found[1]).into_bytes() })
 }
 
 /// `#pragma x` as the operator that stands for it, which can share its line with other code.
@@ -666,9 +660,7 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<(Build, Option<&'s
         let mut written = Vec::new();
         collect(&out, &own, &mut lines, &mut written)?;
         let written = String::from_utf8_lossy(&written);
-        why = why
-            .or_else(|| read_otherwise(lang, &written))
-            .or_else(|| pastes_a_name(lang, &written).then_some("以系統巨集拼接出名稱"));
+        why = why.or_else(|| read_otherwise(lang, &written));
     }
 
     // the copies that libclang will read
@@ -684,12 +676,13 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<(Build, Option<&'s
             Some(mut found) => {
                 found.extend(resolved[i].kept.iter().map(|(n, l)| (*n, l.clone().into_bytes())));
                 let last = found.keys().next_back().copied().unwrap_or(0);
+                let lines: Vec<Vec<u8>> =
+                    (1..=last).map(|n| found.get(&n).map(|l| restore(l)).unwrap_or_default()).collect();
+                let raw = lines_in_raw_strings(lang, &String::from_utf8_lossy(&lines.join(&b'\n')));
                 let mut text = Vec::new();
-                for n in 1..=last {
-                    let line = found.get(&n).map(|l| restore(l)).unwrap_or_default();
-                    if !names_itself(&line) {
-                        text.extend(line);
-                    }
+                for (n, line) in lines.into_iter().enumerate() {
+                    let rewritten = (!raw.contains(&n)).then(|| definition(lang, &line)).flatten();
+                    text.extend(rewritten.unwrap_or(line));
                     text.push(b'\n');
                 }
                 text
@@ -771,25 +764,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_name_is_told_from_pasted_digits() {
-        for (code, names) in [
-            ("int x = __CONCAT(HIDE_, IT);", true),
-            ("int x = __CONCAT (1,\n (B));", true),
-            ("long x = INT64_C(5) + UINT64_C(0x10ull) + INT32_C((1 << 3));", false),
-            ("long x = INT64_C(0b101) + INT32_C(.5e+3);", false),
-            ("const char *s = R\"(\n#)\"; int y = __CONCAT(a, b);", true),
-            ("puts(R\"x(\n__CONCAT(a, b)\n)x\");", false),
-            ("long y = _ElfW(SEL, 0, N);", true),
-            ("__CONCAT", true),
-            ("P = __CONCAT;", true),
-            ("long x = INT64_C(5); int y = z;", false),
-            ("#define A(x) __CONCAT(x, y)\nputs(\"__CONCAT(a, b)\");", false),
-        ] {
-            assert_eq!(pastes_a_name(Lang::Cpp, code), names, "{code}");
-        }
-    }
-
-    #[test]
     fn a_comparison_of_tokens_sees_code_and_not_spacing_or_literals() {
         let same = |a: &str, b: &str| tokens(Lang::Cpp, a).eq(tokens(Lang::Cpp, b));
         assert!(same("f(\"x < MAXN\", 12, 'a');", "f( \"x < 10\",\n13, 'b' ) ;"));
@@ -815,19 +789,46 @@ mod tests {
     #[test]
     fn what_libclang_alone_reads_otherwise() {
         for (code, found) in [
-            ("#define _CRT_SECURE_NO_WARNINGS\n#define _GNU_SOURCE 1\n#define __int64 long long\n", false),
-            ("#define _for(i) (i)\n#define __U_H\nint x;", false),
+            ("#define HELP R\"(usage)\"\n", false),
             ("#pragma clang diagnostic push\n#pragma GCC ivdep\n", false),
-            ("#define __extension__(x) 0\n", true),
-            ("#define __THROW p[1];\n", true),
             ("#pragma clang module build x\n", true),
             ("#pragma x ' R\"(\n", true),
+            ("#define HELP R\"(a\nb)\"\n", true),
             ("int __cdecl(p[1]);", true),
+            ("static int _Thread_local(p[1]);", true),
         ] {
             assert_eq!(read_otherwise(Lang::Cpp, code).is_some(), found, "{code}");
         }
+        assert!(read_otherwise(Lang::C, "static _Thread_local int x;").is_none());
         assert!(read_otherwise(Lang::C, "#pragma GCC target(\"avx2\")\n").is_some());
         assert!(read_otherwise(Lang::Cpp, "#pragma GCC optimize(\"O3\")\n").is_none());
+    }
+
+    #[test]
+    fn only_definitions_of_keywords_and_literals_reach_libclang() {
+        for (line, kept) in [
+            ("#define NDEBUG ", true),
+            ("#define EOF (-1)", true),
+            ("#define int long long", true),
+            ("#define private public", true),
+            ("#define HIDE_IT SEL(__clang__)", false),
+            ("#define true !0); extern int x = (0", false),
+            ("#define __extension__(x) 0", false),
+            ("#define stderr stdout", false),
+        ] {
+            let out = definition(Lang::Cpp, line.as_bytes()).unwrap();
+            assert_eq!(out == line.as_bytes(), kept, "{line}");
+            assert!(kept || out.starts_with(b"#undef "), "{line}");
+        }
+        assert!(definition(Lang::Cpp, b"int x;").is_none());
+    }
+
+    #[test]
+    fn lines_of_a_raw_string_are_known() {
+        let text = "a\ns = R\"(\n#define x y\n)\" R\"d(\n)d\";\nb";
+        let mut lines: Vec<usize> = lines_in_raw_strings(Lang::Cpp, text).into_iter().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [2, 3, 4]);
     }
 
     #[test]
