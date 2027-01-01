@@ -47,6 +47,11 @@ pub struct Submission {
 }
 
 impl Submission {
+    /// Headers, then sources, one by one; a file that cannot be read is empty.
+    pub fn read_files(&self) -> Vec<Vec<u8>> {
+        self.headers.iter().chain(&self.sources).map(|p| fs::read(p).unwrap_or_default()).collect()
+    }
+
     pub fn read_all(&self) -> String {
         self.headers
             .iter()

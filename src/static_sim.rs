@@ -1,5 +1,6 @@
 //! Static similarity: regex cleaning + regex tokenizer, token n-grams, winnowing (MOSS),
 //! Greedy String Tiling (JPlag), regex feature vectors and shared rare literals/comments.
+use crate::directives::{code_text, normalize};
 use crate::lang::Lang;
 use crate::util::{cosine, fnv, jaccard, lcs_ratio};
 use regex::Regex;
@@ -441,7 +442,41 @@ pub fn build_profile(
     feature_rules: &[(String, Regex)],
     base: Option<&StaticProfile>,
 ) -> StaticProfile {
-    let (mut clean, mut literals) = clean_source(src, lang);
+    let (clean, literals) = clean_source(src, lang);
+    profile_of(lang, src.to_string(), clean, literals, feature_rules, base)
+}
+
+/// `build_profile` for a comparison with common code, on both sides of it; `base` is None for the
+/// common code itself. With that code taken out, whatever the regex cleaner mistakes for a comment or
+/// blanks with its directive would leave a copy with nothing to be found by, so C and C++ are read
+/// the way the compiler reads them.
+pub fn build_common_code_profile(
+    lang: Lang,
+    files: &[Vec<u8>],
+    feature_rules: &[(String, Regex)],
+    base: Option<&StaticProfile>,
+) -> StaticProfile {
+    let lossy = |files: &[Vec<u8>]| files.iter().map(|f| String::from_utf8_lossy(f)).collect::<Vec<_>>().join("\n");
+    if lang == Lang::Python {
+        return build_profile(lang, &lossy(files), feature_rules, base);
+    }
+    let files: Vec<Vec<u8>> = files.iter().map(|f| normalize(f)).collect();
+    let raw = lossy(&files);
+    // all that the common code defines is common, used in it or not
+    let clean = code_text(&files, lang == Lang::C, base.is_none()).join("\n");
+    let literals = clean_source(&raw, lang).1;
+    profile_of(lang, raw, clean, literals, feature_rules, base)
+}
+
+/// The profile of `raw`, whose code is `clean`.
+fn profile_of(
+    lang: Lang,
+    raw: String,
+    mut clean: String,
+    mut literals: HashSet<String>,
+    feature_rules: &[(String, Regex)],
+    base: Option<&StaticProfile>,
+) -> StaticProfile {
     let toks = tokenize(&clean, lang);
     let mut common = Vec::new();
     if let Some(base) = base {
@@ -452,8 +487,7 @@ pub fn build_profile(
     let clean_lines: Vec<String> =
         clean.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
     let features = feature_rules.iter().map(|(n, re)| (n.clone(), re.find_iter(&clean).count() as f64)).collect();
-    let mut p =
-        StaticProfile { raw: src.to_string(), clean_lines, toks, common, literals, features, ..Default::default() };
+    let mut p = StaticProfile { raw, clean_lines, toks, common, literals, features, ..Default::default() };
     let norm = p.norm();
     let (mut fingerprints, mut kgrams) = (HashSet::new(), HashSet::new());
     if p.n_common() == 0 {

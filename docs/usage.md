@@ -1,6 +1,6 @@
 # 使用手冊
 
-本文以 v2.1.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
+本文以 v2.2.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
 
 > 提交是**不受信任的程式碼**。建議在專用虛擬機或用完即丟的環境執行。
 
@@ -11,11 +11,11 @@
 **預建執行檔**（需 glibc 2.39 以上，例如 Ubuntu 24.04；aarch64 把檔名中的 `x86_64` 換掉）：
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/codesim-2.1.0-linux-x86_64.tar.gz
+curl -LO https://github.com/conashin/codesim/releases/download/v2.2.0/codesim-2.2.0-linux-x86_64.tar.gz
 ```
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/SHA256SUMS
+curl -LO https://github.com/conashin/codesim/releases/download/v2.2.0/SHA256SUMS
 ```
 
 ```bash
@@ -23,7 +23,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-tar -xzf codesim-2.1.0-linux-x86_64.tar.gz
+tar -xzf codesim-2.2.0-linux-x86_64.tar.gz
 ```
 
 **自行建置**（Rust 1.89 以上），執行檔在 `target/release/codesim`：
@@ -97,7 +97,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 |---|---|---|
 | `--tests DIR` | 無 | 測資資料夾，須至少有一個 `*.in` |
 | `--rules FILE` | 內建規則 | 整份取代內建規則 |
-| `--base PATH` | 無 | 共用程式碼，單一檔案或資料夾；見下方說明 |
+| `--base PATH` | 無 | 2.2.0 起。共用程式碼，單一檔案或資料夾；見下方說明 |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
 | `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |
@@ -125,7 +125,12 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 
 - **文字與 token 類指標**：與骨架逐行相同且順序未變的行，或連續 8 個以上拼寫相同的 token，不參與比對。改過名稱的骨架不會扣除；學生自己寫的迴圈即使結構與骨架相似也會保留。
 - **機器碼、AST、PDG**：扣掉骨架本身具有的特徵。骨架無法單獨編譯，或 libclang 無法完整解析時，這些指標對所有配對停用，並在執行訊息、「設定」工作表與 JSON 的 `base.note` 註明。需要學生補完的函式，請在骨架中保留可編譯的空殼。
-- 扣除後剩下不到 8 個 token 的提交，所屬配對的靜態分數為 0，配對備註會註明。
+- 扣除後原始碼剩下不到 8 個 token 的提交，所屬配對的靜態分數為 0，配對備註會註明。若雙方編譯結果仍有自己的內容（AST 路徑 10 條以上；沒有 AST 時為 24 個以上的 opcode 片段），備註另標「請人工確認」；分數與判定不因此改變。
+- 使用 `--base` 時，C / C++ 原始碼按編譯器的讀法切詞（三字元組、續行、註解、raw string），並納入**有被使用**的 `#define` 本體；沒用到的巨集不計。例外：用到的巨集含 `##` 拼接（`, ##__VA_ARGS__` 不算）或用到 `__CONCAT`、`INT64_C` 一類系統拼接巨集時，全部巨集本體都納入；其他系統標頭的拼接巨集不認得。與變數同名的函式型巨集視為有使用。有用到的共同樣板巨集若不在共用程式碼內，會提高彼此的相似度。
+- 使用 `--base` 時，AST 無法確認與 g++ 編譯內容一致的提交（例如含 `#line` 或系統拼接巨集），其 AST 與 PDG 只在會提高分數時計入。
+- 不在 `--base` 檢查範圍：以 `#include` 引入、副檔名不是原始檔或標頭檔的檔案。
+- 改過名稱的骨架不會扣除：抄襲者把骨架改名時，扣除可能讓該配對的分數**下降**（Python 尤其明顯），可疑時請對照不加 `--base` 的結果。
+- 共用程式碼至少要有一個原始檔（`.c` / `.cpp` / `.py`）；標頭檔請與原始檔放在同一資料夾。路徑不能與提交資料夾重疊。
 - 行為分數、規則與 lint 仍以完整的提交計算。
 
 ## 5. 結果
