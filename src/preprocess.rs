@@ -7,14 +7,16 @@
 //!
 //! g++ only ever runs through the sandbox tool runner, and only the lines that belong to the
 //! submission's own files are taken from its output.
-use crate::directives::{normalize, scan, Directive};
+use crate::directives::{code_text, normalize, scan, Directive, PASTERS};
 use crate::lang::Lang;
 use crate::sandbox::{read_untrusted, Build, CopiedFile, Sandbox};
+use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 const WALL_SEC: f64 = 60.0;
 const MAX_OUTPUT: u64 = 64 << 20;
@@ -40,12 +42,78 @@ impl<E: std::error::Error> From<E> for Failure {
 }
 
 pub fn prepare(sb: &Sandbox, lang: Lang, build: &Build) -> Prepared {
-    let why = match rewrite(sb, lang, build) {
-        Ok(build) => return Prepared { build, unverified: None },
-        Err(Failure::Unfaithful(why)) => Some(why.to_string()),
-        Err(Failure::Broken(why)) => build.ok.then_some(why),
+    let (build, why) = match rewrite(sb, lang, build) {
+        Ok((copies, why)) => (copies, why.map(str::to_string)),
+        Err(Failure::Unfaithful(why)) => (build.clone(), Some(why.to_string())),
+        Err(Failure::Broken(why)) => (build.clone(), build.ok.then_some(why)),
     };
-    Prepared { build: build.clone(), unverified: why.map(|w| format!("無法確認 AST 涵蓋全部程式碼：{w}")) }
+    Prepared { build, unverified: why.map(|w| format!("無法確認 AST 涵蓋全部程式碼：{w}")) }
+}
+
+/// A system macro that pastes is left for libclang to expand, with clang's predefines, so a name it puts
+/// together can stand for something else than for g++. Digits alone, as in `INT64_C(5)`, name nothing; any
+/// other use of such a macro, an alias of it included, counts.
+/// `text` holds no comments. `directives`: lines that start with `#` are directives, as in g++ output.
+fn pastes_a_name(lang: Lang, text: &[u8], directives: bool) -> bool {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| {
+        // one alternative per kind of token, so that nothing is looked for inside another
+        Regex::new(concat!(
+            r#"\n|[ \t\r\x0b\x0c]+|(?:u8|[uUL])?R"[^()\\\s"]{0,16}\(|"#,
+            r#"(?:u8|[uUL])?(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|"#,
+            r#"\.?[0-9](?:[eE][+-]|[\w.])*|(?:\$|[^\W\d])[\w$]*|\S"#
+        ))
+        .unwrap()
+    });
+    let text = String::from_utf8_lossy(text);
+    // `armed`: the last token was a pasting macro; `depth`: parentheses open in its arguments
+    let (mut at, mut line_start, mut armed, mut depth) = (0, true, false, 0usize);
+    while let Some(found) = token.find_at(&text, at) {
+        let mut t = found.as_str();
+        at = found.end();
+        if t == "\n" {
+            line_start = true;
+            continue;
+        }
+        if t.starts_with([' ', '\t', '\r', '\x0b', '\x0c']) {
+            continue;
+        }
+        if let Some((prefix, delim)) = t.strip_suffix('(').and_then(|t| t.split_once("R\"")) {
+            if lang == Lang::C {
+                // no raw strings: the prefix is a word, and what follows is read on its own
+                at = found.start() + prefix.len() + 1;
+                t = "R";
+            } else {
+                let close = format!("){delim}\"");
+                at = text[at..].find(&close).map_or(text.len(), |i| at + i + close.len());
+                t = "\"";
+            }
+        }
+        if t == "#" && line_start && directives {
+            at = text[at..].find('\n').map_or(text.len(), |i| at + i);
+            continue;
+        }
+        line_start = false;
+        let word = !t.contains(['"', '\'']) && t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
+        if depth > 0 {
+            if word {
+                return true;
+            }
+            match t {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+        } else if armed {
+            if t != "(" {
+                return true;
+            }
+            (armed, depth) = (false, 1);
+        } else {
+            armed = word && PASTERS.contains(&t);
+        }
+    }
+    armed
 }
 
 struct Source {
@@ -399,7 +467,8 @@ fn preprocess(sb: &Sandbox, lang: Lang, dir: &Path, rel: &Path, extra: &[&str]) 
     })
 }
 
-fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
+/// The build with copies for libclang, and what those copies cannot be trusted with.
+fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<(Build, Option<&'static str>), Failure> {
     let mut sources = Vec::new();
     for f in &build.files {
         let text = normalize(&fs::read(&f.copy)?);
@@ -410,6 +479,9 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
         }
         if found.marker_in_literal {
             return Err(Failure::Unfaithful("字串中含行標記樣式"));
+        }
+        if found.ambiguous_header {
+            return Err(Failure::Unfaithful("條件指示詞中的標頭名稱有歧義"));
         }
         sources.push(Source {
             rel: f.copy.strip_prefix(&build.dir)?.to_path_buf(),
@@ -456,6 +528,15 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
         collect(&out, &own, &mut lines)?;
     }
 
+    // before expansion too: pass 2 expands own macros in arguments that g++ pastes as they are written
+    let written: Vec<Vec<u8>> = resolved.iter().map(|r| r.text.clone()).collect();
+    let written = code_text(&written, lang == Lang::C, false).concat();
+    let expanded = lines.iter().flatten().any(|l| {
+        let text: Vec<u8> = l.values().flat_map(|l| l.iter().copied().chain(*b"\n")).collect();
+        pastes_a_name(lang, &text, true)
+    });
+    let why = (expanded || pastes_a_name(lang, written.as_bytes(), false)).then_some("以系統巨集拼接出名稱");
+
     // the copies that libclang will read
     let dir = new_dir("pp_ast")?;
     let inc = format!("#pragma codesim_inc_{tag} ");
@@ -483,7 +564,7 @@ fn rewrite(sb: &Sandbox, lang: Lang, build: &Build) -> Result<Build, Failure> {
         let copy = write(&dir, &s.rel, &text)?;
         files.push(CopiedFile { copy, original: f.original.clone(), is_source: f.is_source });
     }
-    Ok(Build { dir, files, ..build.clone() })
+    Ok((Build { dir, files, ..build.clone() }, why))
 }
 
 #[cfg(test)]
@@ -545,6 +626,25 @@ mod tests {
         let out = crate::util::within(60, move || resolve(&source(&text, true), &[], &mut Vec::new()).unwrap().text);
         assert_eq!(words(&out), ["a", "b"]);
         assert_eq!(newlines(&out), depth * 4 + 3);
+    }
+
+    #[test]
+    fn a_pasted_name_is_told_from_pasted_digits() {
+        for (code, names) in [
+            ("int x = __CONCAT(HIDE_, IT);", true),
+            ("int x = __CONCAT (1,\n (B));", true),
+            ("long x = INT64_C(5) + UINT64_C(0x10ull) + INT32_C((1 << 3));", false),
+            ("long x = INT64_C(0b101) + INT32_C(.5e+3);", false),
+            ("const char *s = R\"(\n#)\"; int y = __CONCAT(a, b);", true),
+            ("puts(R\"x(\n__CONCAT(a, b)\n)x\");", false),
+            ("long y = _ElfW(SEL, 0, N);", true),
+            ("__CONCAT", true),
+            ("P = __CONCAT;", true),
+            ("long x = INT64_C(5); int y = z;", false),
+            ("#define A(x) __CONCAT(x, y)\nputs(\"__CONCAT(a, b)\");", false),
+        ] {
+            assert_eq!(pastes_a_name(Lang::Cpp, code.as_bytes(), true), names, "{code}");
+        }
     }
 
     #[test]

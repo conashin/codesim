@@ -316,3 +316,69 @@ fn an_initialised_variable_length_array_costs_nothing() {
     assert_eq!(pair["static_metrics"]["ast_path"], 1.0, "{pair}");
     assert!(!pair["notes"].to_string().contains("AST"), "{pair}");
 }
+
+/// Spellings that make the directive scanner read something else than g++ does. Each one once got
+/// the subscript in `hidden` past R01 with a pass and no warning.
+#[test]
+fn a_scanner_that_disagrees_with_g_plus_plus_never_yields_a_pass() {
+    let main = "#include <cstdio>\nint hidden(int *p);\nint main() { int a[2] = {0, 1}; printf(\"%d\\n\", hidden(a)); return 0; }\n";
+    let body = "int hidden(int *p) { return p[1]; }\n";
+    let after = |lines: &str| format!("{main}{lines}\n{body}");
+    // `lines` ends inside a conditional that the text after `body` closes, out of g++'s sight
+    let after_open = |lines: &str| format!("{main}{lines}\n{body}/* )\"\n#endif\n// */\n");
+    // g++ sees `??'` as `^`; read as `?`, `?`, `'` it hides the `/*` behind it
+    let open = "int one = 1 ??' '\"'; /*";
+    let cases = [
+        ("nul.cpp", after("#\0line 100 \"elsewhere.h\"")),
+        ("nul_splice.cpp", after("#\\\0\nline 100 \"elsewhere.h\"")),
+        ("header.cpp", format!("{main}#if 0\n#include </*>\n#endif\n{body}#if 0\n*/\n#endif\n")),
+        ("has_include.cpp", format!("{main}#if __has_include(</*>)\n#endif\n{body}#if 0\n*/\n#endif\n")),
+        ("trigraph.cpp", format!("{main}{open}\n#if 0\n*/\n{body}{}\n#endif\n*/\n", open.replace("one", "two"))),
+        ("suffix.cpp", after("#if 0\n\"\"R\"(\n#endif\n#line 100 \"elsewhere.h\"\n#if 0\n)\"\n#endif")),
+        // a header name only if g++ runs the line; in a skipped one `/*` opens a comment
+        ("dependency.cpp", after_open("#if 0\n#pragma GCC dependency </*>\nR\"( */\n#endif")),
+        ("unrun.cpp", after_open("#if 0\n#if __has_include(</*>)\nR\"( */\n#endif\n#endif")),
+        ("unrun_elif.cpp", after_open("#if 1\n#elif __has_include(</*>)\nR\"( */\n#endif")),
+        ("alias.cpp", format!("{main}#define HI __has_include\n#if HI(</*>)\n#endif\n{body}#if 1 /* */\n#endif\n")),
+        // a `#` at the start of a line inside a raw string is no directive
+        (
+            "raw_hash.cpp",
+            format!(
+                "{main}#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n\
+#define HIDE_IT SEL(__clang__)\nconst char *banner = R\"(\n#)\"; int hidden(int *p) {{ return __CONCAT(HIDE_, IT); }}\n"
+            ),
+        ),
+        // pass 2 expands `N` where g++ pastes it as written
+        ("own_arg.cpp", format!("{main}#include <cstdint>\n#define N 5\n#define NL p[1]\nint hidden(int *p) {{ return INT64_C(N); }}\n")),
+        (
+            "alias_paste.cpp",
+            format!("{main}#include <cstdint>\n#define N 1\n#define N2 p[1]\n#define N_2 0\n#define P __CONCAT\nint hidden(int *p) {{ return P(N, 2); }}\n"),
+        ),
+        (
+            "pasted.cpp",
+            format!(
+                "{main}#define SEL_1 0\n#define SEL___clang__ p[1]\n#define SEL2(x) SEL_##x\n#define SEL(x) SEL2(x)\n\
+#define HIDE_IT SEL(__clang__)\nint hidden(int *p) {{ return __CONCAT(HIDE_, IT); }}\n"
+            ),
+        ),
+    ];
+    let Some(v) = analyse("scanner", &cases) else { return };
+    let passed: Vec<_> = cases
+        .iter()
+        .map(|(file, _)| file.trim_end_matches(".cpp"))
+        .filter(|sub| r01(&v, sub).0 == "通過" || v["submissions"][sub]["build_ok"] != true)
+        .map(|sub| format!("{sub}: build_ok={} {:?}", v["submissions"][sub]["build_ok"], r01(&v, sub)))
+        .collect();
+    assert!(passed.is_empty(), "{passed:#?}");
+}
+
+#[test]
+fn a_system_macro_that_pastes_digits_keeps_the_verdict() {
+    let constant =
+        "#include <cstdio>\n#include <cstdint>\nint main() { printf(\"%lld\\n\", (long long)INT64_C(5)); return 0; }\n";
+    let other = "#include <cstdio>\nint main() { puts(\"x\"); return 0; }\n";
+    let Some(v) = analyse("digits", &[("constant.cpp", constant.to_string()), ("other.cpp", other.to_string())]) else {
+        return;
+    };
+    assert_eq!(r01(&v, "constant"), ("通過", ""));
+}

@@ -23,6 +23,8 @@ pub struct Scan {
     pub directives: Vec<Directive>,
     /// a raw string has a line that looks like a preprocessor line marker
     pub marker_in_literal: bool,
+    /// `(<...>` on an `#if` line would be read differently if the compiler skipped the line
+    pub ambiguous_header: bool,
     /// ordinary code appears after the last directive
     pub trailing_code: bool,
 }
@@ -41,18 +43,39 @@ pub fn normalize(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What `??` followed by `c` stands for.
+fn trigraph(c: u8) -> u8 {
+    match c {
+        b'=' => b'#',
+        b'/' => b'\\',
+        b'\'' => b'^',
+        b'(' => b'[',
+        b')' => b']',
+        b'!' => b'|',
+        b'<' => b'{',
+        b'>' => b'}',
+        _ => b'~',
+    }
+}
+
+/// White space within a line; the compiler also takes a NUL for it.
+fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | 0x0b | 0x0c | 0)
+}
+
 /// The character at `i` after trigraphs and line splices, and the offset following it.
 fn peek(s: &[u8], mut i: usize) -> Option<(u8, usize)> {
     loop {
         let (c, next) = match s.get(i..)? {
-            [b'?', b'?', b'=', ..] => (b'#', i + 3),
-            [b'?', b'?', b'/', ..] => (b'\\', i + 3),
+            [b'?', b'?', x @ (b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'), ..] => {
+                (trigraph(*x), i + 3)
+            }
             [c, ..] => (*c, i + 1),
             [] => return None,
         };
         if c == b'\\' {
             let mut j = next;
-            while matches!(s.get(j), Some(b' ' | b'\t' | 0x0b | 0x0c)) {
+            while s.get(j).is_some_and(|&c| is_blank(c)) {
                 j += 1;
             }
             if s.get(j) == Some(&b'\n') {
@@ -118,6 +141,9 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
     let mut current: Option<Directive> = None;
     let mut want_name = false;
     let mut line_start = true;
+    let mut before = [String::new(), String::new()];
+    // no `>` is left on this line
+    let mut unclosed = false;
     let mut i = 0;
     while let Some((c, n)) = peek(s, i) {
         let begin = i;
@@ -132,9 +158,11 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
                 out.directives.push(d);
             }
             line_start = true;
+            before = Default::default();
+            unclosed = false;
             continue;
         }
-        if space.is_some() || matches!(c, b' ' | b'\t' | 0x0b | 0x0c) {
+        if space.is_some() || is_blank(c) {
             if let Some(d) = current.as_mut().filter(|_| !want_name) {
                 d.arg.push(' ');
             }
@@ -142,7 +170,35 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
         }
         // a token
         let mut word = vec![c];
-        if c == b'"' || c == b'\'' {
+        let takes_header = c == b'<'
+            && !want_name
+            && !unclosed
+            && current.as_ref().is_some_and(|d| header_name_follows(&d.name, &before));
+        // g++ reads a header name only on a line it evaluates, and `__has_include` can go by another name
+        let conditional = current.as_ref().is_some_and(|d| matches!(d.name.as_str(), "if" | "elif"));
+        if c == b'<' && conditional && before[1] == "(" && !unclosed {
+            if let Some(end) = header_name(s, n) {
+                let mut inside = Vec::new();
+                let mut j = n;
+                while let Some((x, k)) = peek(s, j).filter(|_| j < end) {
+                    j = k;
+                    inside.push(x);
+                }
+                out.ambiguous_header |= inside.iter().any(|x| matches!(x, b'"' | b'\'' | b'\\'))
+                    || inside.windows(2).any(|w| w == b"/*" || w == b"//");
+            }
+        }
+        if takes_header {
+            match header_name(s, n) {
+                Some(end) => {
+                    while let Some((x, k)) = peek(s, i).filter(|_| i < end) {
+                        i = k;
+                        word.push(x);
+                    }
+                }
+                None => unclosed = true,
+            }
+        } else if c == b'"' || c == b'\'' {
             while let Some((x, k)) = peek(s, i).filter(|p| p.0 != b'\n') {
                 i = k;
                 word.push(x);
@@ -200,6 +256,7 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
                 }
             }
             d.arg.push_str(&text);
+            before = [std::mem::take(&mut before[1]), text.into_owned()];
         } else {
             out.trailing_code = true;
         }
@@ -211,25 +268,6 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
     out
 }
 
-/// `peek` with the trigraphs that matter to the spelling of code but not to finding directives.
-fn peek_code(s: &[u8], i: usize) -> Option<(u8, usize)> {
-    let (c, next) = peek(s, i)?;
-    if c == b'?' && s.get(next) == Some(&b'?') {
-        let mapped = match s.get(next + 1) {
-            Some(b'\'') => b'^',
-            Some(b'(') => b'[',
-            Some(b')') => b']',
-            Some(b'!') => b'|',
-            Some(b'<') => b'{',
-            Some(b'>') => b'}',
-            Some(b'-') => b'~',
-            _ => return Some((c, next)),
-        };
-        return Some((mapped, next + 2));
-    }
-    Some((c, next))
-}
-
 /// Offset after the line splices at `i`, which belong to no character.
 fn after_splices(s: &[u8], mut i: usize) -> usize {
     loop {
@@ -238,7 +276,7 @@ fn after_splices(s: &[u8], mut i: usize) -> usize {
             Some([b'?', b'?', b'/', ..]) => i + 3,
             _ => return i,
         };
-        while matches!(s.get(j), Some(b' ' | b'\t' | 0x0b | 0x0c)) {
+        while s.get(j).is_some_and(|&c| is_blank(c)) {
             j += 1;
         }
         if s.get(j) != Some(&b'\n') {
@@ -253,7 +291,7 @@ fn newlines(s: &[u8]) -> usize {
 }
 
 /// System macros that paste their argument onto something, so that it names a macro not spelled out.
-pub const PASTERS: [&str; 11] = [
+pub const PASTERS: [&str; 30] = [
     "__CONCAT",
     "INT8_C",
     "INT16_C",
@@ -265,12 +303,31 @@ pub const PASTERS: [&str; 11] = [
     "UINT32_C",
     "UINT64_C",
     "UINTMAX_C",
+    "__INT64_C",
+    "__INTMAX_C",
+    "__UINT32_C",
+    "__UINT64_C",
+    "__UINTMAX_C",
+    "__MATH_TG",
+    "__MATH_TG_F32",
+    "__MATH_TG_F64X",
+    "__GLIBC_USE",
+    "__f32",
+    "__f32x",
+    "__f64",
+    "__f64x",
+    "__f128",
+    "__gthrw",
+    "_GLIBCXX_HAS_NESTED_TYPE",
+    "ElfW",
+    "_ElfW",
+    "_ElfW_1",
 ];
 
 /// A universal character name, `\u00e9`, at `i`: the character and the offset after it.
 fn ucn(s: &[u8], i: usize) -> Option<(char, usize)> {
-    let (_, n) = peek_code(s, i).filter(|p| p.0 == b'\\')?;
-    let (kind, mut j) = peek_code(s, n)?;
+    let (_, n) = peek(s, i).filter(|p| p.0 == b'\\')?;
+    let (kind, mut j) = peek(s, n)?;
     let digits = match kind {
         b'u' => 4,
         b'U' => 8,
@@ -278,7 +335,7 @@ fn ucn(s: &[u8], i: usize) -> Option<(char, usize)> {
     };
     let mut value = 0;
     for _ in 0..digits {
-        let (c, k) = peek_code(s, j)?;
+        let (c, k) = peek(s, j)?;
         value = value * 16 + char::from(c).to_digit(16)?;
         j = k;
     }
@@ -291,9 +348,20 @@ fn ascii_name(word: &[u8]) -> String {
     word.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("_u{:x}_", u32::from(c)) }).collect()
 }
 
+/// A header name, in which nothing is a comment or a literal, is one only in a few places: right after
+/// `#include` and inside `__has_include(`. `before` holds the last two tokens of the directive's
+/// argument.
+fn header_name_follows(directive: &str, before: &[String; 2]) -> bool {
+    match directive {
+        "include" | "include_next" | "import" => before[1].is_empty(),
+        "if" | "elif" => before[1] == "(" && matches!(before[0].as_str(), "__has_include" | "__has_include_next"),
+        _ => false,
+    }
+}
+
 /// Offset after a header name `<...>` that starts at `i` and ends on the same line.
 fn header_name(s: &[u8], mut i: usize) -> Option<usize> {
-    while let Some((c, n)) = peek_code(s, i).filter(|p| p.0 != b'\n') {
+    while let Some((c, n)) = peek(s, i).filter(|p| p.0 != b'\n') {
         if c == b'>' {
             return Some(n);
         }
@@ -337,9 +405,6 @@ enum At {
 
 /// Cut one normalized file into `pieces`; `used` collects the identifiers of ordinary code.
 fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<String>) -> Pieces {
-    // the compiler takes a NUL for a space
-    let s: Vec<u8> = s.iter().map(|&c| if c == 0 { b' ' } else { c }).collect();
-    let s = s.as_slice();
     let mut pieces = Pieces::new();
     let (mut at, mut line_start, mut i) = (At::Code, true, 0);
     // the directive being read and the last two tokens of its argument: a header name, in which nothing
@@ -351,7 +416,7 @@ fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<Str
     loop {
         let start = after_splices(s, i);
         push(&mut pieces, None, &"\n".repeat(newlines(&s[i..start])));
-        let Some((c, n)) = peek_code(s, start) else { break };
+        let Some((c, n)) = peek(s, start) else { break };
         let owner = (at == At::Body).then(|| macros.len() - 1);
         let comment = if c == b'/' { comment_end(s, n) } else { None };
         if c == b'\n' {
@@ -361,7 +426,7 @@ fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<Str
             before = Default::default();
             continue;
         }
-        if comment.is_some() || matches!(c, b' ' | b'\t' | 0x0b | 0x0c) {
+        if comment.is_some() || is_blank(c) {
             if at == At::AfterName {
                 at = At::Body;
             }
@@ -371,24 +436,14 @@ fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<Str
             continue;
         }
         // a token
-        if c == b'<' && at == At::OtherDirective && !unclosed {
-            let takes_one = match directive.as_str() {
-                "include" | "include_next" | "import" => before[1].is_empty(),
-                "if" | "elif" => {
-                    before[1] == "(" && matches!(before[0].as_str(), "__has_include" | "__has_include_next")
+        if c == b'<' && at == At::OtherDirective && !unclosed && header_name_follows(&directive, &before) {
+            match header_name(s, n) {
+                Some(end) => {
+                    i = end;
+                    push(&mut pieces, None, &"\n".repeat(newlines(&s[start..i])));
+                    continue;
                 }
-                "pragma" => before[0] == "GCC" && before[1] == "dependency",
-                _ => false,
-            };
-            if takes_one {
-                match header_name(s, n) {
-                    Some(end) => {
-                        i = end;
-                        push(&mut pieces, None, &"\n".repeat(newlines(&s[start..i])));
-                        continue;
-                    }
-                    None => unclosed = true,
-                }
+                None => unclosed = true,
             }
         }
         i = n;
@@ -396,13 +451,13 @@ fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<Str
         let text: String;
         if c == b'"' || c == b'\'' {
             // one that is not closed ends with its line, as for the compiler
-            while let Some((x, k)) = peek_code(s, i).filter(|p| p.0 != b'\n') {
+            while let Some((x, k)) = peek(s, i).filter(|p| p.0 != b'\n') {
                 i = k;
                 if x == c {
                     break;
                 }
                 if x == b'\\' {
-                    if let Some((_, k)) = peek_code(s, i).filter(|p| p.0 != b'\n') {
+                    if let Some((_, k)) = peek(s, i).filter(|p| p.0 != b'\n') {
                         i = k;
                     }
                 }
@@ -417,7 +472,7 @@ fn read_code(s: &[u8], c_lang: bool, macros: &mut Vec<Macro>, used: &mut Vec<Str
                 word = first.to_string().into_bytes();
                 i = end;
             }
-            while let Some((x, k)) = peek_code(s, i) {
+            while let Some((x, k)) = peek(s, i) {
                 if let Some((next, end)) = ucn(s, i) {
                     word.extend(next.to_string().bytes());
                     i = end;
@@ -612,7 +667,6 @@ int a = x # y;\n#define S(a) \\\n  #a\n";
             "#if 0\n#include <R\"(>\n#endif\nkeep;\n",
             "#if __has_include(<R\"(>)\n#endif\nkeep;\n",
             "#if 0\n#include </*>\n#endif\nkeep; // */\n",
-            "#if 0\n#pragma GCC dependency </*>\n#endif\nkeep; // */\n",
             "#if __has_include(</*>)\n#endif\nkeep; // */\n",
             "#if 1 < 2 //> /*\n#endif\nkeep; // */\n",
             "#if 0\n#elif 1 < 2 //> /*\n#endif\nkeep; // */\n",
