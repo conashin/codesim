@@ -15,6 +15,7 @@ pub struct Directive {
     /// offset of the newline ending the logical line, or the length of the source
     pub end: usize,
     /// ordinary code appears between the previous directive and this one
+    #[cfg_attr(not(test), allow(dead_code))]
     pub code_before: bool,
 }
 
@@ -23,8 +24,6 @@ pub struct Scan {
     pub directives: Vec<Directive>,
     /// a raw string has a line that looks like a preprocessor line marker
     pub marker_in_literal: bool,
-    /// `(<...>` on an `#if` line would be read differently if the compiler skipped the line
-    pub ambiguous_header: bool,
     /// ordinary code appears after the last directive
     pub trailing_code: bool,
 }
@@ -174,20 +173,6 @@ pub fn scan(s: &[u8], c_lang: bool) -> Scan {
             && !want_name
             && !unclosed
             && current.as_ref().is_some_and(|d| header_name_follows(&d.name, &before));
-        // g++ reads a header name only on a line it evaluates, and `__has_include` can go by another name
-        let conditional = current.as_ref().is_some_and(|d| matches!(d.name.as_str(), "if" | "elif"));
-        if c == b'<' && conditional && before[1] == "(" && !unclosed {
-            if let Some(end) = header_name(s, n) {
-                let mut inside = Vec::new();
-                let mut j = n;
-                while let Some((x, k)) = peek(s, j).filter(|_| j < end) {
-                    j = k;
-                    inside.push(x);
-                }
-                out.ambiguous_header |= inside.iter().any(|x| matches!(x, b'"' | b'\'' | b'\\'))
-                    || inside.windows(2).any(|w| w == b"/*" || w == b"//");
-            }
-        }
         if takes_header {
             match header_name(s, n) {
                 Some(end) => {

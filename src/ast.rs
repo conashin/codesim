@@ -191,6 +191,34 @@ unsafe fn tokens(tu: CXTranslationUnit, from: &mut Tokens, range: CXSourceRange)
     Cow::Borrowed(&all.spellings[first..last])
 }
 
+// SAFETY contract: `file` is a non-null handle from the live translation unit.
+/// The canonical name of `file`, if it is one of the submission's.
+unsafe fn own_file(ctx: &mut Ctx, file: CXFile) -> Option<String> {
+    let own = ctx.own;
+    ctx.file_cache
+        .entry(cx(clang_getFileName(file)))
+        .or_insert_with_key(|f| {
+            let c = std::fs::canonicalize(f).ok()?.to_string_lossy().into_owned();
+            own.contains(&c).then_some(c)
+        })
+        .clone()
+}
+
+// SAFETY contract: `def` is a macro definition of the live translation unit `tu`.
+/// Whether a macro stands for keywords and literals only, as in `#define int long long`.
+unsafe fn only_words(tu: CXTranslationUnit, def: CXCursor) -> bool {
+    let mut toks: *mut CXToken = ptr::null_mut();
+    let mut n = 0;
+    clang_tokenize(tu, clang_getCursorExtent(def), &mut toks, &mut n);
+    // the first token is the name
+    let words = (1..n).all(|i| {
+        let kind = clang_getTokenKind(*toks.add(i as usize));
+        kind == CXToken_Keyword || kind == CXToken_Literal
+    });
+    clang_disposeTokens(tu, toks, n);
+    words
+}
+
 extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> CXChildVisitResult {
     // SAFETY: `data` is the `&mut Ctx` passed to clang_visitChildren below and outlives the traversal;
     // all cursors come from the live translation unit in `ctx.tu`.
@@ -204,17 +232,20 @@ extern "C" fn visit(cursor: CXCursor, _parent: CXCursor, data: CXClientData) -> 
         if file.is_null() {
             return CXChildVisit_Continue;
         }
-        let fname = cx(clang_getFileName(file));
-        let own = ctx.own;
-        let canon = ctx
-            .file_cache
-            .entry(fname)
-            .or_insert_with_key(|f| {
-                let c = std::fs::canonicalize(f).ok()?.to_string_lossy().into_owned();
-                own.contains(&c).then_some(c)
-            })
-            .clone();
-        let Some(file) = canon else { return CXChildVisit_Continue };
+        let own = own_file(ctx, file);
+        // macro records are no part of the tree
+        if clang_isPreprocessing(clang_getCursorKind(cursor)) != 0 {
+            if own.is_none() && clang_getCursorKind(cursor) == CXCursor_MacroExpansion {
+                // what the submission's macro puts into another file is skipped below without being seen
+                let def = clang_getCursorReferenced(cursor);
+                let mut at: CXFile = ptr::null_mut();
+                let loc = clang_getCursorLocation(def);
+                clang_getExpansionLocation(loc, &mut at, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                ctx.tree.incomplete |= !at.is_null() && own_file(ctx, at).is_some() && !only_words(ctx.tu, def);
+            }
+            return CXChildVisit_Continue;
+        }
+        let Some(file) = own else { return CXChildVisit_Continue };
 
         let kind = cx(clang_getCursorKindSpelling(clang_getCursorKind(cursor)));
         let mut node =
@@ -337,7 +368,7 @@ pub fn parse(sources: &[&Path], own_files: &[&Path], lang: Lang, sys_inc: &[Stri
                 cptrs.len() as i32,
                 ptr::null_mut(),
                 0,
-                CXTranslationUnit_None,
+                CXTranslationUnit_DetailedPreprocessingRecord,
             );
             if tu.is_null() {
                 tree.errors.push(format!("無法解析 {}", src.display()));
