@@ -3,6 +3,7 @@
 use crate::ast::{self, AstFeatures, Tree};
 use crate::astworker;
 use crate::binsim::{opcode_grams, parse_objdump, OBJDUMP};
+use crate::directives::PASTERS;
 use crate::lang::{discover, discover_base, discover_tests, normalize_output, Lang, Submission, TestCase};
 use crate::lint::{self, Diag, LintTools};
 use crate::pdg::{self, PdgFeatures};
@@ -10,7 +11,9 @@ use crate::preprocess;
 use crate::profile::parse_callgrind;
 use crate::rules::{check_static, check_syscalls, load_rules, Rule, RuleResult, StaticInput};
 use crate::sandbox::{Build, Limits, Sandbox, SandboxInfo};
-use crate::static_sim::{build_profile, cohort_idf, default_features, static_similarity, Region, StaticProfile};
+use crate::static_sim::{
+    build_common_code_profile, build_profile, cohort_idf, default_features, static_similarity, Region, StaticProfile,
+};
 use crate::trace::{self, BehaviourProfile, Event};
 use crate::util::{count_map, fnv, jaccard, subtract, weighted_jaccard};
 use anyhow::{bail, ensure, Context, Result};
@@ -113,6 +116,10 @@ pub struct SubResult {
     pub ast: Option<AstFeatures>,
     pub ast_errors: Vec<String>,
     pub pdg: Option<PdgFeatures>,
+    /// after the common code is taken out, see `OWN_PATHS`
+    pub own_compiled: bool,
+    /// with common code only: the tree may not show what g++ compiles
+    pub doubtful: bool,
     /// `ast` and `pdg` come from a tree that libclang could not complete
     pub partial: bool,
     /// why a metric of this submission is missing; repeated on every pair it is part of
@@ -124,6 +131,13 @@ pub struct SubResult {
     pub opcode_grams: Option<HashSet<u64>>,
     pub behaviour: BehaviourProfile,
 }
+
+/// A submission with next to no source of its own has at least this much compiled code of its own only
+/// if something it does was not seen, or if the compiler made much of little: this many paths in its
+/// tree, or without a tree this many distinct runs of opcodes. Both happen, so this only asks for a
+/// look at the pair and never changes a score.
+const OWN_PATHS: f64 = 10.0;
+const OWN_GRAMS: usize = 24;
 
 /// What the common code looks like to each metric.
 pub struct Base {
@@ -367,7 +381,7 @@ fn analyse_base(
     sub: Submission,
     features: &[(String, Regex)],
 ) -> Result<Base> {
-    let profile = build_profile(sub.lang, &sub.read_all(), features, None);
+    let profile = build_common_code_profile(sub.lang, &sub.read_files(), features, None);
     ensure!(!profile.toks.is_empty(), "共用程式碼沒有任何內容");
     let mut base = Base { lang: sub.lang, profile, opcode_grams: None, trees: None, note: None };
     if sub.lang == Lang::Python {
@@ -596,6 +610,12 @@ fn pairwise(subs: &[SubResult], has_base: bool, tests: &[String], mutants: &[Str
             if let Some(v) = s.gst {
                 stat.insert("gst", v);
             }
+            // grams of runs too short to have any are equal only because both sets are empty
+            let common = a.profile.n_common() + b.profile.n_common() > 0;
+            if common && a.profile.kgrams.is_empty() && b.profile.kgrams.is_empty() {
+                stat.remove("token_ngram");
+                stat.remove("winnow");
+            }
             // two sides with nothing left but common code are not alike, there is nothing to compare
             let left = |x: usize, y: usize| !has_base || x + y > 0;
             if let (Some(x), Some(y)) = (&a.opcode_grams, &b.opcode_grams) {
@@ -620,7 +640,8 @@ fn pairwise(subs: &[SubResult], has_base: bool, tests: &[String], mutants: &[Str
             // part of a tree may be missing, so what it does not share proves nothing; what it does
             // share is still there, and one unreadable line must not take it away
             let with: BTreeMap<_, _> = stat.iter().chain(&tree).map(|(k, v)| (*k, *v)).collect();
-            if !(a.partial || b.partial) || weighted_score(&with, STATIC_W) > weighted_score(&stat, STATIC_W) {
+            let whole = !(a.partial || b.partial || a.doubtful || b.doubtful);
+            if whole || weighted_score(&with, STATIC_W) > weighted_score(&stat, STATIC_W) {
                 stat = with;
             }
             let nothing_own = a.profile.nothing_own() || b.profile.nothing_own();
@@ -651,6 +672,9 @@ fn pairwise(subs: &[SubResult], has_base: bool, tests: &[String], mutants: &[Str
             }
             if nothing_own {
                 notes.push("至少一方扣除共用程式碼後幾乎沒有剩下的程式碼：靜態分數為 0".into());
+                if a.own_compiled && b.own_compiled {
+                    notes.push("雙方的編譯結果仍有自己的內容：請人工確認".into());
+                }
             }
             if s.gst.is_none() {
                 notes.push("GST 超過運算上限：本組不計 GST，相符區段可能不完整".into());
@@ -707,6 +731,16 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
     if let Some(b) = &base_sub {
         let same = |s: &Submission| (s.lang == Lang::Python) == (b.lang == Lang::Python);
         ensure!(subs.iter().any(same), "沒有任何提交與共用程式碼（{}）的語言相同", b.lang.name());
+    }
+    if let Some(path) = &opts.base {
+        // it would be a submission itself, or take a student's work out of the comparison
+        let real = |p: &std::path::Path| std::fs::canonicalize(p).with_context(|| format!("讀不到 {}", p.display()));
+        let (base, dir) = (real(path)?, real(&opts.submissions)?);
+        ensure!(
+            !base.starts_with(&dir) && !dir.starts_with(&base),
+            "共用程式碼不能與提交資料夾重疊：{}",
+            path.display()
+        );
     }
     let tests = if opts.static_only { Vec::new() } else { discover_tests(opts.tests.as_deref())? };
     let (rules, feat_override) = load_rules(opts.rules.as_deref())?;
@@ -832,13 +866,23 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
         .zip(partial)
         .map(|(((((sub, built), tree), diags), behaviour), partial)| {
             let base = base.as_ref().filter(|b| b.applies_to(sub.lang));
-            let profile = build_profile(sub.lang, &sub.read_all(), &features, base.map(|b| &b.profile));
+            let profile = match base {
+                Some(b) => build_common_code_profile(sub.lang, &sub.read_files(), &features, Some(&b.profile)),
+                None => build_profile(sub.lang, &sub.read_all(), &features, None),
+            };
             let mut notes = Vec::new();
+            // with the common code gone, a tree that may not be what g++ compiles could hide a copy
+            // libclang can also miss a body that a system macro pastes together, and reports nothing
+            let doubtful = base.is_some()
+                && (built.ast_input.as_ref().is_some_and(|a| a.unverified.is_some())
+                    || profile.toks.iter().any(|t| PASTERS.contains(&t.text.as_str())));
             // a parser that crashed or gave up leaves nothing to compare, which the pairs say
             if partial {
                 notes.push("AST 不完整：AST 與 PDG 只在會提高分數時計入".to_string());
             } else if libclang.is_ok() && sub.lang != Lang::Python && built.build.ok && tree.is_err() {
                 notes.push("AST 無法解析：不計 AST 與 PDG".to_string());
+            } else if doubtful && tree.is_ok() {
+                notes.push("AST 無法確認涵蓋全部程式碼：AST 與 PDG 只在會提高分數時計入".to_string());
             }
             let tree = tree.ok();
             let mut ast = tree.as_ref().map(ast::features).filter(|f| f.n_funcs > 0);
@@ -851,6 +895,10 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
             if let Some(b) = base {
                 b.subtract(&mut opcode_grams, &mut ast, &mut pdg);
             }
+            let own_compiled = match &ast {
+                Some(a) => a.paths.values().sum::<f64>() >= OWN_PATHS,
+                None => opcode_grams.as_ref().is_some_and(|g| g.len() >= OWN_GRAMS),
+            };
             SubResult {
                 build_ok: built.build.ok,
                 build_log: built.build.log,
@@ -861,6 +909,8 @@ pub fn analyze(opts: &Options, log: &dyn Fn(String)) -> Result<Analysis> {
                 profile,
                 ast,
                 pdg,
+                own_compiled,
+                doubtful,
                 partial,
                 notes,
                 diags,
