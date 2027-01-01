@@ -150,7 +150,7 @@ JSON 字串裡的反斜線要寫兩次（`\\s`、`\\b`）。`_` 開頭的欄位�
   - 分析用的副本經 g++ 預處理後與提交本身不同。多檔提交中，標頭裡只有部分原始檔啟用的條件區塊（例如只在一個 `.cpp` 定義 `LIB_IMPL`）屬於此類。
   - 系統巨集或系統標頭展開時會用到提交自己的巨集（常數與關鍵字以外），例如以 `__CONCAT` 拼出自己的巨集名。
   - 自訂的常數之後被系統標頭重新定義（例如在 `#include` 之前 `#define NULL 0`）。
-  - 使用 `__cdecl`、`_Nonnull`、C++ 中的 `_Thread_local` 等 clang 另有意義的名稱、`#pragma clang module`，或 C 提交使用 `#pragma GCC target` / `optimize`。
+  - 使用 `__cdecl`、`_Nonnull`、`__名稱__` 形式的非 GNU 關鍵字、C++ 中的 `_Thread_local` 等 clang 另有意義的名稱、`#pragma clang module`，或 C 提交使用 `#pragma GCC target` / `optimize`。
 - 編譯失敗的提交仍以解析到的部分判定，附註「AST 解析錯誤」，`require` 規則可能因此誤判。
 - 編譯成功、但 libclang 無法完整解析時（例如 C 提交使用 GNU 巢狀函式等擴充），同樣處理。含該提交的配對只有在 AST / PDG 相似度會提高靜態分數時才計入。
 

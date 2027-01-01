@@ -113,7 +113,7 @@ fn tokens(lang: Lang, text: &str) -> impl Iterator<Item = (&str, bool)> {
 }
 
 /// Keywords and predefined macros of clang that g++ takes for ordinary names.
-const CLANG_ONLY: [&str; 15] = [
+const CLANG_ONLY: [&str; 14] = [
     "__cdecl",
     "__stdcall",
     "__fastcall",
@@ -122,7 +122,6 @@ const CLANG_ONLY: [&str; 15] = [
     "__regcall",
     "__pascal",
     "__private_extern__",
-    "__module_private__",
     "_Nonnull",
     "_Nullable",
     "_Nullable_result",
@@ -135,13 +134,42 @@ const CLANG_ONLY: [&str; 15] = [
 const C_ONLY: [&str; 7] =
     ["_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local"];
 
+/// The names of the form `__x__` that are words of GNU C or C++, not macros.
+const GNU_WORDS: [&str; 17] = [
+    "__FUNCTION__",
+    "__PRETTY_FUNCTION__",
+    "__alignof__",
+    "__asm__",
+    "__attribute__",
+    "__complex__",
+    "__const__",
+    "__extension__",
+    "__imag__",
+    "__inline__",
+    "__label__",
+    "__real__",
+    "__restrict__",
+    "__signed__",
+    "__typeof__",
+    "__volatile__",
+    "__func__",
+];
+
+/// Whether clang may know a name that g++ takes for an ordinary one. g++ has expanded every macro it
+/// knows, so a `__x__` that is left and is none of its words can only be the submission's own name, or one
+/// that clang predefines, such as `__INT32_C_SUFFIX__` or `__clang__`.
+fn clang_may_know(name: &str) -> bool {
+    CLANG_ONLY.contains(&name)
+        || (name.len() > 4 && name.starts_with("__") && name.ends_with("__") && !GNU_WORDS.contains(&name))
+}
+
 /// Why libclang, or the comparison with g++, may take the submission's lines of pass-2 output for other
 /// code than g++ does.
 fn read_otherwise(lang: Lang, text: &str) -> Option<&'static str> {
     let mut directive: Vec<&str> = Vec::new();
     for (t, in_directive) in tokens(lang, text) {
         if !in_directive {
-            if CLANG_ONLY.contains(&t) || (lang == Lang::Cpp && C_ONLY.contains(&t)) {
+            if clang_may_know(t) || (lang == Lang::Cpp && C_ONLY.contains(&t)) {
                 return Some("使用 clang 另有意義的名稱");
             }
         } else if t != "\n" {
@@ -178,7 +206,8 @@ constexpr const_cast continue decltype default delete do double dynamic_cast els
 extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator \
 private protected public register reinterpret_cast restrict return short signed sizeof static \
 static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename \
-union unsigned using virtual void volatile wchar_t while _Bool";
+union unsigned using virtual void volatile wchar_t while _Bool __alignof__ __const__ __inline __inline__ \
+__int128 __restrict __restrict__ __signed__ __typeof__ __volatile__";
 
 /// The lines, counted from 0, that begin inside a raw string.
 fn lines_in_raw_strings(lang: Lang, text: &str) -> HashSet<usize> {
@@ -196,14 +225,20 @@ fn lines_in_raw_strings(lang: Lang, text: &str) -> HashSet<usize> {
 
 /// A `#define` line of pass-2 output as the copy for libclang gets it. The system headers may test what
 /// the submission defines, so a macro that stands for keywords and literals stays. Any other is taken
-/// away: g++ has expanded it wherever it is used, and libclang must not expand it anywhere else, such as
+/// away, as are the names of the compiler's own words such as `__attribute__`, which system macros are
+/// built from: g++ has expanded it wherever it is used, and libclang must not expand it anywhere else, such as
 /// in a system macro or header. Should that change what the copy means, the comparison with g++ sees it.
 fn definition(lang: Lang, line: &[u8]) -> Option<Vec<u8>> {
     static DEFINE: OnceLock<Regex> = OnceLock::new();
     let define = DEFINE.get_or_init(|| Regex::new(r"^#define ([^\s(]+)(\(?)(.*)$").unwrap());
     let text = String::from_utf8_lossy(line);
     let found = define.captures(&text)?;
-    let words = found[2].is_empty()
+    // names from other compilers that students define; the rest of the `__x` names are the headers' own
+    let habit = ["__forceinline", "__inline", "__int8", "__int16", "__int32", "__int64"].contains(&&found[1]);
+    let internal =
+        !habit && found[1].strip_prefix("__").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_lowercase()));
+    let words = !internal
+        && found[2].is_empty()
         && tokens(lang, &found[3]).all(|(t, _)| {
             matches!(t, "\"\"" | "0" | "(" | ")" | "-" | "+") || KEYWORDS.split_whitespace().any(|k| k == t)
         });
@@ -796,6 +831,8 @@ mod tests {
             ("#define HELP R\"(a\nb)\"\n", true),
             ("int __cdecl(p[1]);", true),
             ("static int _Thread_local(p[1]);", true),
+            ("Show __INT32_C_SUFFIX__(p[1]);", true),
+            ("int a __attribute__((unused)) = sizeof(__func__) + __builtin_popcount(__gcd(4, 2));", false),
         ] {
             assert_eq!(read_otherwise(Lang::Cpp, code).is_some(), found, "{code}");
         }
@@ -810,6 +847,12 @@ mod tests {
             ("#define NDEBUG ", true),
             ("#define EOF (-1)", true),
             ("#define int long long", true),
+            ("#define inline __inline__", true),
+            ("#define __STDC_LIMIT_MACROS ", true),
+            ("#define __inline inline", true),
+            ("#define __int64 long long", true),
+            ("#define __attribute__ ", false),
+            ("#define __access__ int", false),
             ("#define private public", true),
             ("#define HIDE_IT SEL(__clang__)", false),
             ("#define true !0); extern int x = (0", false),

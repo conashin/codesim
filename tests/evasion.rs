@@ -612,6 +612,16 @@ fn a_system_macro_never_brings_the_submissions_macros_back() {
         ),
         // a pasting macro that no list names
         ("unlisted.cpp", main_with(&format!("#include <linux/const.h>\n{select}"), "s += _AC(HIDE_, IT);")),
+        // clang predefines it as nothing, so the name vanishes and `p[1]` reads as a declarator
+        (
+            "predefined.cpp",
+            main_with(
+                "struct Show { Show(int v = -1) { if (v >= 0) printf(\"%d\\n\", v); } };\n",
+                "{ Show __INT32_C_SUFFIX__(p[1]); }",
+            ),
+        ),
+        // a system macro that is empty for clang and keeps its argument for g++ without `__attribute__`
+        ("emptied.cpp", main_with("#define __attribute__\n#define __access__\n", "__attr_access((s += p[1]));")),
         ("alignas.cpp", main_with("", "int _Alignas((s += p[1], 8));")),
         ("thread_local.cpp", main_with("", "{ static int _Thread_local(p[1]); }")),
         ("module_private.cpp", main_with("", "{ static int __module_private__(p[1]); }")),
@@ -639,6 +649,11 @@ fn harmless_definitions_keep_the_verdict() {
             "#include <cstdio>\nint main() {\n  const char *art = R\"(\n#define not a directive\n)\"; puts(art); puts(R\"x(a\n#define b(c) d)x\");\n}\n",
         ),
         (
+            "gnu_words.cpp",
+            "#define inline __inline__\n#define _GNU_SOURCE\n#define __STDC_LIMIT_MACROS\n#include <cstdint>\n#include <cstdio>\n\
+inline int one() __attribute__((unused));\nint one() { return 1; }\nint main() { printf(\"%d %s %s\\n\", one(), __func__, __PRETTY_FUNCTION__); }\n",
+        ),
+        (
             "ctype.c",
             "#include <stdio.h>\n#include <ctype.h>\n#define tolower(c) tolower((unsigned char)(c))\n#define toupper(c) toupper((unsigned char)(c))\n\
 int main(void) { char ch = 'A'; putchar(tolower(ch)); putchar(toupper(ch)); return 0; }\n",
@@ -650,7 +665,7 @@ int main(void) { char ch = 'A'; putchar(tolower(ch)); putchar(toupper(ch)); retu
         ),
     ];
     let Some(v) = analyse("harmless", &cases) else { return };
-    let changed: Vec<_> = ["raw_macro", "raw_lines", "ctype", "portable"]
+    let changed: Vec<_> = ["raw_macro", "raw_lines", "gnu_words", "ctype", "portable"]
         .iter()
         .map(|sub| (sub, v["submissions"][*sub]["build_ok"].as_bool(), r01(&v, sub)))
         .filter(|(_, ok, r)| (*ok, *r) != (Some(true), ("通過", "")))
