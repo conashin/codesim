@@ -1,6 +1,6 @@
 # 使用手冊
 
-本文以 v2.1.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
+本文以 v2.2.0 為準。相依套件與沙箱限制見 [README](../README.md)，作業規則見 [規則檔參考](rules.md)。
 
 > 提交是**不受信任的程式碼**。建議在專用虛擬機或用完即丟的環境執行。
 
@@ -11,11 +11,11 @@
 **預建執行檔**（需 glibc 2.39 以上，例如 Ubuntu 24.04；aarch64 把檔名中的 `x86_64` 換掉）：
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/codesim-2.1.0-linux-x86_64.tar.gz
+curl -LO https://github.com/conashin/codesim/releases/download/v2.2.0/codesim-2.2.0-linux-x86_64.tar.gz
 ```
 
 ```bash
-curl -LO https://github.com/conashin/codesim/releases/download/v2.1.0/SHA256SUMS
+curl -LO https://github.com/conashin/codesim/releases/download/v2.2.0/SHA256SUMS
 ```
 
 ```bash
@@ -23,7 +23,7 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ```bash
-tar -xzf codesim-2.1.0-linux-x86_64.tar.gz
+tar -xzf codesim-2.2.0-linux-x86_64.tar.gz
 ```
 
 **自行建置**（Rust 1.89 以上），執行檔在 `target/release/codesim`：
@@ -97,7 +97,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 |---|---|---|
 | `--tests DIR` | 無 | 測資資料夾，須至少有一個 `*.in` |
 | `--rules FILE` | 內建規則 | 整份取代內建規則 |
-| `--base PATH` | 無 | 共用程式碼，單一檔案或資料夾；見下方說明 |
+| `--base PATH` | 無 | 2.2.0 起。共用程式碼，單一檔案或資料夾；見下方說明 |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
 | `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |
