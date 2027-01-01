@@ -3,7 +3,7 @@
 //! At -O2 identifier names vanish, dead code is eliminated, for/while are lowered to the same
 //! branches and small helpers are inlined. Comparing opcode n-grams of the student's own functions
 //! therefore resists renaming, dead-code insertion, loop rewrites and function splitting.
-use crate::util::{fnv, jaccard};
+use crate::util::fnv;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -82,10 +82,6 @@ pub fn opcode_grams(funcs: &[Vec<String>], n: usize) -> HashSet<u64> {
         }
     }
     g
-}
-
-pub fn asm_similarity(a: Option<&HashSet<u64>>, b: Option<&HashSet<u64>>) -> Option<f64> {
-    Some(jaccard(a?, b?))
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use crate::lang::Lang;
 use crate::util::{cosine, fnv, jaccard, lcs_ratio};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 pub const NGRAM_K: usize = 5;
@@ -65,6 +66,8 @@ fn word_set(s: &'static str) -> HashSet<&'static str> {
 #[derive(Clone, Debug)]
 pub struct Tok {
     pub norm: String,
+    /// as written, except that a string literal is a placeholder
+    pub text: String,
     pub line: usize,
 }
 
@@ -73,6 +76,8 @@ pub struct StaticProfile {
     pub raw: String,
     pub clean_lines: Vec<String>,
     pub toks: Vec<Tok>,
+    /// per token: part of the given common code, which is never compared; empty without common code
+    pub common: Vec<bool>,
     /// long string literals + comments, for "shared rare literal" evidence
     pub literals: HashSet<String>,
     pub features: Vec<(String, f64)>,
@@ -83,6 +88,15 @@ pub struct StaticProfile {
 impl StaticProfile {
     pub fn norm(&self) -> Vec<&str> {
         self.toks.iter().map(|t| t.norm.as_str()).collect()
+    }
+
+    pub fn n_common(&self) -> usize {
+        self.common.iter().filter(|c| **c).count()
+    }
+
+    /// Too little is left without the common code for a match to mean anything.
+    pub fn nothing_own(&self) -> bool {
+        self.n_common() > 0 && self.toks.len() - self.n_common() < GST_MIN
     }
 }
 
@@ -146,7 +160,7 @@ pub fn tokenize(clean: &str, lang: Lang) -> Vec<Tok> {
         } else {
             t.to_string()
         };
-        toks.push(Tok { norm, line });
+        toks.push(Tok { norm, text: t.to_string(), line });
     }
     toks
 }
@@ -252,6 +266,11 @@ fn intern<'a>(tokens: &[&'a str], ids: &mut HashMap<&'a str, u32>) -> Vec<u32> {
 /// Each round looks only at runs that cannot be extended to the left, since a longest one never can:
 /// trying every start of a long run again is what makes repetitive code cubic.
 pub fn gst_within(a: &[&str], b: &[&str], min_len: usize, budget: u64) -> Gst {
+    gst_without(a, b, (&[], &[]), min_len, budget)
+}
+
+/// `gst_within` that leaves out the tokens marked in `common` (one mark per token, or no marks).
+fn gst_without(a: &[&str], b: &[&str], common: (&[bool], &[bool]), min_len: usize, budget: u64) -> Gst {
     if a.len() < min_len || b.len() < min_len {
         return Gst { similarity: Some(0.0), tiles: vec![] };
     }
@@ -265,8 +284,9 @@ pub fn gst_within(a: &[&str], b: &[&str], min_len: usize, budget: u64) -> Gst {
     let starts: Vec<(usize, &[usize])> =
         a.windows(min_len).enumerate().filter_map(|(i, g)| index.get(g).map(|js| (i, js.as_slice()))).collect();
 
-    let mut marked_a = vec![false; a.len()];
-    let mut marked_b = vec![false; b.len()];
+    let marks = |common: &[bool], n: usize| if common.is_empty() { vec![false; n] } else { common.to_vec() };
+    let (mut marked_a, mut marked_b) = (marks(common.0, a.len()), marks(common.1, b.len()));
+    let own = marked_a.iter().chain(&marked_b).filter(|m| !**m).count();
     let mut tiles = Vec::new();
     let mut work = 0u64;
     let mut finished = false;
@@ -338,20 +358,119 @@ pub fn gst_within(a: &[&str], b: &[&str], min_len: usize, budget: u64) -> Gst {
     }
     let covered: usize = tiles.iter().map(|t| t.2).sum();
     tiles.sort_by_key(|x| std::cmp::Reverse(x.2));
-    let similarity = finished.then(|| 2.0 * covered as f64 / (a.len() + b.len()) as f64);
+    let similarity = finished.then(|| if own == 0 { 0.0 } else { 2.0 * covered as f64 / own as f64 });
     Gst { similarity, tiles }
 }
 
-pub fn build_profile(lang: Lang, src: &str, feature_rules: &[(String, Regex)]) -> StaticProfile {
-    let (clean, literals) = clean_source(src, lang);
+/// Which of `toks` belong to the common code. The spelling has to match, not just the kind of token:
+/// ordinary loops look alike once names are gone, and a student's own must stay comparable.
+fn mark_common(toks: &[Tok], base: &[Tok]) -> Vec<bool> {
+    let text = |t: &'_ [Tok]| t.iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+    let (a, b) = (text(toks), text(base));
+    let (a, b): (Vec<&str>, Vec<&str>) =
+        (a.iter().map(String::as_str).collect(), b.iter().map(String::as_str).collect());
+    let mut common = vec![false; toks.len()];
+    for (i, _, n) in gst_within(&a, &b, GST_MIN, GST_BUDGET).tiles {
+        common[i..i + n].fill(true);
+    }
+    // the end of a given function, say, is too short for a tile once an answer was written into it
+    for run in unchanged_lines(toks, base) {
+        common[run].fill(true);
+    }
+    common
+}
+
+/// The tokens of every line that is still in place, as a diff against `base` would show it.
+fn unchanged_lines(toks: &[Tok], base: &[Tok]) -> Vec<Range<usize>> {
+    /// Cells of the table: far above any assignment, and only short leftovers are missed beyond it.
+    const CAP: usize = 16_000_000;
+    fn lines(toks: &[Tok]) -> Vec<(Vec<&str>, Range<usize>)> {
+        let mut at = 0;
+        toks.chunk_by(|x, y| x.line == y.line)
+            .map(|l| {
+                at += l.len();
+                (l.iter().map(|t| t.text.as_str()).collect(), at - l.len()..at)
+            })
+            .collect()
+    }
+    let (a, b) = (lines(toks), lines(base));
+    let w = b.len() + 1;
+    if (a.len() + 1).saturating_mul(w) > CAP {
+        return vec![];
+    }
+    // longest common subsequence of a[i..] and b[j..]
+    let mut lcs = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i * w + j] = if a[i].0 == b[j].0 {
+                lcs[(i + 1) * w + j + 1] + 1
+            } else {
+                lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut same = Vec::new();
+    while i < a.len() && j < b.len() {
+        if a[i].0 == b[j].0 {
+            same.push(a[i].1.clone());
+            (i, j) = (i + 1, j + 1);
+        } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    same
+}
+
+/// Remove the lines that hold nothing but common code, keeping the line count.
+fn blank_common_lines(clean: &str, toks: &[Tok], common: &[bool]) -> String {
+    let mut only_common: HashMap<usize, bool> = HashMap::new();
+    for (t, c) in toks.iter().zip(common) {
+        *only_common.entry(t.line).or_insert(true) &= c;
+    }
+    let lines = clean.lines().enumerate();
+    lines.map(|(i, l)| if only_common.get(&(i + 1)) == Some(&true) { "" } else { l }).collect::<Vec<_>>().join("\n")
+}
+
+/// `base` is the profile of the common code to leave out, in the same language.
+pub fn build_profile(
+    lang: Lang,
+    src: &str,
+    feature_rules: &[(String, Regex)],
+    base: Option<&StaticProfile>,
+) -> StaticProfile {
+    let (mut clean, mut literals) = clean_source(src, lang);
+    let toks = tokenize(&clean, lang);
+    let mut common = Vec::new();
+    if let Some(base) = base {
+        common = mark_common(&toks, &base.toks);
+        clean = blank_common_lines(&clean, &toks, &common);
+        literals.retain(|l| !base.literals.contains(l));
+    }
     let clean_lines: Vec<String> =
         clean.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
-    let toks = tokenize(&clean, lang);
     let features = feature_rules.iter().map(|(n, re)| (n.clone(), re.find_iter(&clean).count() as f64)).collect();
-    let mut p = StaticProfile { raw: src.to_string(), clean_lines, toks, literals, features, ..Default::default() };
+    let mut p =
+        StaticProfile { raw: src.to_string(), clean_lines, toks, common, literals, features, ..Default::default() };
     let norm = p.norm();
-    let fingerprints = winnow(&norm, NGRAM_K, WINNOW_W);
-    let kgrams = kgram_hashes(&norm, NGRAM_K).into_iter().collect();
+    let (mut fingerprints, mut kgrams) = (HashSet::new(), HashSet::new());
+    if p.n_common() == 0 {
+        fingerprints = winnow(&norm, NGRAM_K, WINNOW_W);
+        kgrams.extend(kgram_hashes(&norm, NGRAM_K));
+    } else {
+        // no gram may reach across common code: what is on either side is not adjacent
+        let mut at = 0;
+        for run in p.common.chunk_by(|x, y| x == y) {
+            let own = &norm[at..at + run.len()];
+            at += run.len();
+            if !run[0] && own.len() >= NGRAM_K {
+                fingerprints.extend(winnow(own, NGRAM_K, WINNOW_W));
+                kgrams.extend(kgram_hashes(own, NGRAM_K));
+            }
+        }
+    }
     p.fingerprints = fingerprints;
     p.kgrams = kgrams;
     p
@@ -396,7 +515,7 @@ pub fn static_similarity(a: &StaticProfile, b: &StaticProfile, idf: &HashMap<u64
     let frac = |n: usize| if n == 0 { 0.0 } else { inter.len() as f64 / n as f64 };
     let winnow_contain = frac(a.fingerprints.len()).max(frac(b.fingerprints.len()));
     let (na, nb) = (a.norm(), b.norm());
-    let g = gst_within(&na, &nb, GST_MIN, GST_BUDGET);
+    let g = gst_without(&na, &nb, (&a.common, &b.common), GST_MIN, GST_BUDGET);
     let fa: HashMap<&str, f64> = a.features.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let fb: HashMap<&str, f64> = b.features.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let regions = g
@@ -440,12 +559,70 @@ mod tests {
     #[test]
     fn renaming_is_invisible() {
         let f: Vec<(String, Regex)> = vec![];
-        let a = build_profile(Lang::Cpp, "int main(){int total=0;for(int i=0;i<10;i++){total+=i*2;}return total;}", &f);
-        let b = build_profile(Lang::Cpp, "int main(){int s=0;for(int k=0;k<99;k++){s+=k*7;}return s;}", &f);
+        let a = build_profile(
+            Lang::Cpp,
+            "int main(){int total=0;for(int i=0;i<10;i++){total+=i*2;}return total;}",
+            &f,
+            None,
+        );
+        let b = build_profile(Lang::Cpp, "int main(){int s=0;for(int k=0;k<99;k++){s+=k*7;}return s;}", &f, None);
         let idf = cohort_idf([&a, &b].into_iter());
         let s = static_similarity(&a, &b, &idf);
         assert!((s.token_ngram - 1.0).abs() < 1e-9 && (s.winnow - 1.0).abs() < 1e-9);
         assert!((s.gst.unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    const SKELETON: &str = "#include <cstdio>\nint read_all(int *a, int cap) {\n    int n = 0;\n    while (n < cap && scanf(\"%d\", &a[n]) == 1) n++;\n    return n;\n}\n// TODO: finish\nint main() {\n    static int a[1000];\n    int n = read_all(a, 1000);\n    return 0;\n}\n";
+
+    fn with_body(body: &str) -> String {
+        SKELETON.replace("    return 0;", &format!("{body}    return 0;"))
+    }
+
+    fn against(base: Option<&str>, a: &str, b: &str) -> (StaticProfile, StaticProfile, StaticScores) {
+        let base = base.map(|s| build_profile(Lang::Cpp, s, &[], None));
+        let [a, b] = [a, b].map(|s| build_profile(Lang::Cpp, s, &[], base.as_ref()));
+        let idf = cohort_idf([&a, &b].into_iter());
+        let s = static_similarity(&a, &b, &idf);
+        (a, b, s)
+    }
+
+    #[test]
+    fn common_code_is_left_out() {
+        let a = with_body("    int best = a[0];\n    for (int i = 1; i < n; i++) if (a[i] > best) best = a[i];\n    printf(\"%d\", best);\n");
+        let b = with_body("    double sum = 0; int k = n;\n    do { sum += a[--k] * 0.5; } while (k > 0);\n    puts(sum > 10 ? \"big\" : \"small\");\n");
+        let (_, _, with) = against(None, &a, &b);
+        let (pa, _, without) = against(Some(SKELETON), &a, &b);
+        assert!(with.gst.unwrap() > 0.5, "{:?}", with.gst);
+        assert_eq!((without.gst, without.regions.len()), (Some(0.0), 0));
+        assert!(without.token_ngram < 0.1 && without.winnow < 0.1 && without.text < 0.1);
+        assert_eq!(pa.clean_lines.first().map(String::as_str), Some("int best = a[0];"));
+        assert!(!pa.literals.iter().any(|l| l.contains("todo")), "{:?}", pa.literals);
+
+        // a renamed copy is still one, and its region is the student's part in the original numbering
+        let copy = a
+            .replace("best", "mx")
+            .replace("int i", "int q")
+            .replace("i <", "q <")
+            .replace("i++", "q++")
+            .replace("[i]", "[q]");
+        let (_, _, s) = against(Some(SKELETON), &a, &copy);
+        assert!(s.gst.unwrap() > 0.99 && s.token_ngram > 0.99 && s.winnow > 0.99);
+        assert_eq!((s.regions[0].0 .0, s.regions[0].1 .0), (11, 11));
+    }
+
+    #[test]
+    fn own_code_that_resembles_the_common_code_stays() {
+        let loop_of = |f: &str, v: &str| format!("{f}() {{ for (int {v} = 0; {v} < 10; {v}++) f({v}); }}\n");
+        let (a, _, s) = against(Some(&loop_of("void g", "i")), &loop_of("int main", "j"), &loop_of("int main", "k"));
+        assert_eq!(a.n_common(), 0);
+        assert_eq!(s.gst, Some(1.0));
+    }
+
+    #[test]
+    fn nothing_is_left_of_the_untouched_skeleton() {
+        let (a, b, s) = against(Some(SKELETON), SKELETON, &with_body("    n++;\n"));
+        assert!(a.nothing_own() && b.nothing_own());
+        assert_eq!((s.gst, s.regions.len()), (Some(0.0), 0));
     }
 
     #[test]

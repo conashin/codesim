@@ -63,6 +63,16 @@ tests/
 
 支援 `.cpp`（以 C++11 編譯）、`.c`（C11）與單檔 `.py`。至少要有兩份提交。
 
+### 共用程式碼
+
+題目附了骨架時，請用 `--base` 指定，否則全班都會很相似：
+
+```bash
+sudo ./target/release/codesim submissions --base skeleton.cpp --tests tests
+```
+
+原樣留下的部分不列入靜態分數與「比對區段」；行為分數與規則不受影響。骨架要能單獨編譯，否則所有配對不計機器碼、AST 與 PDG。細節見[使用手冊](docs/usage.md#共用程式碼)。
+
 ### 權限
 
 需以 root 執行，受測程式才能降權成 `nobody`。無法降權時預設拒絕執行；`--allow-unprivileged` 可放行，但提交能讀取你能讀的任何檔案，**僅限完全可信任的提交**。
@@ -79,6 +89,7 @@ chmod -R go-rwx submissions tests
 |---|---|---|
 | `--tests DIR` | 無（以空輸入執行一次） | 測資資料夾 |
 | `--rules FILE` | 內建規則 | 規則 JSON |
+| `--base PATH` | 無 | 發給全班的共用程式碼（檔案或資料夾），比對時扣除 |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
 | `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |

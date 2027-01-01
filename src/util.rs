@@ -92,6 +92,14 @@ pub fn count_map<T: Eq + Hash + Clone>(items: impl IntoIterator<Item = T>) -> Ha
     m
 }
 
+/// Multiset difference; keys that do not occur any more are removed.
+pub fn subtract<T: Eq + Hash>(from: &mut HashMap<T, f64>, base: &HashMap<T, f64>) {
+    from.retain(|k, v| {
+        *v -= base.get(k).copied().unwrap_or(0.0);
+        *v > 0.0
+    });
+}
+
 pub fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -118,6 +126,9 @@ mod tests {
         let m = count_map(["x", "x", "y"]);
         assert!((weighted_jaccard(&m, &m) - 1.0).abs() < 1e-9);
         assert!((cosine(&m, &m, true) - 1.0).abs() < 1e-9);
+        let mut rest = count_map(["x", "x", "y", "z"]);
+        subtract(&mut rest, &count_map(["x", "y", "y"]));
+        assert_eq!(rest, count_map(["x", "z"]));
         assert_eq!(fnv(["a", "b"]), fnv(["a", "b"]));
         assert_ne!(fnv(["ab"]), fnv(["a", "b"]));
     }

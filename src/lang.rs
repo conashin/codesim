@@ -76,6 +76,29 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The common code: one source file, or a directory that is read like the one of a submission.
+pub fn discover_base(path: &Path) -> Result<Submission> {
+    // `discover` skips names that start with a dot, so no submission can have this one
+    let name = ".base".to_string();
+    if path.is_dir() {
+        let Some(sub) = from_dir(path, name) else { bail!("{} 內找不到任何原始碼", path.display()) };
+        return Ok(sub);
+    }
+    let Some(lang) = Lang::from_ext(&ext_of(path)) else { bail!("不支援的共用程式碼：{}", path.display()) };
+    let base = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    Ok(Submission { name, lang, base, sources: vec![path.to_path_buf()], headers: vec![] })
+}
+
+fn from_dir(dir: &Path, name: String) -> Option<Submission> {
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let sources: Vec<_> = files.iter().filter(|p| Lang::from_ext(&ext_of(p)).is_some()).cloned().collect();
+    let headers: Vec<_> = files.iter().filter(|p| is_header(&ext_of(p))).cloned().collect();
+    let langs: Vec<Lang> = sources.iter().filter_map(|p| Lang::from_ext(&ext_of(p))).collect();
+    let lang = if langs.contains(&Lang::Cpp) { Lang::Cpp } else { *langs.iter().min()? };
+    Some(Submission { name, lang, base: dir.to_path_buf(), sources, headers })
+}
+
 /// A submission is either a single source file, or a sub-directory of sources.
 pub fn discover(root: &Path) -> Result<Vec<Submission>> {
     let mut entries: Vec<_> = fs::read_dir(root)?.flatten().map(|e| e.path()).collect();
@@ -93,16 +116,7 @@ pub fn discover(root: &Path) -> Result<Vec<Submission>> {
                 subs.push(Submission { name, lang, base: root.to_path_buf(), sources: vec![entry], headers: vec![] });
             }
         } else if meta.is_dir() {
-            let mut files = Vec::new();
-            walk(&entry, &mut files);
-            let sources: Vec<_> = files.iter().filter(|p| Lang::from_ext(&ext_of(p)).is_some()).cloned().collect();
-            let headers: Vec<_> = files.iter().filter(|p| is_header(&ext_of(p))).cloned().collect();
-            if sources.is_empty() {
-                continue;
-            }
-            let langs: Vec<Lang> = sources.iter().filter_map(|p| Lang::from_ext(&ext_of(p))).collect();
-            let lang = if langs.contains(&Lang::Cpp) { Lang::Cpp } else { *langs.iter().min().unwrap() };
-            subs.push(Submission { name: fname, lang, base: entry, sources, headers });
+            subs.extend(from_dir(&entry, fname));
         }
     }
     let mut names: Vec<&str> = subs.iter().map(|s| s.name.as_str()).collect();

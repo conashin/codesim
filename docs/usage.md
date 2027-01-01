@@ -81,6 +81,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | 人數多，想快一點 | `--no-valgrind`（少兩項行為指標）；提交可信任時再加 `--run-jobs 4` |
 | 題目運算量大 | `--cpu 5 --wall 15` |
 | 多執行緒作業 | `--allow-threads` |
+| 題目附了骨架程式 | `--base skeleton.cpp` |
 | 自訂作業規則 | `--rules my-rules.json` |
 | 同時要給腳本讀 | `--json report.json --out report.xlsx` |
 
@@ -96,6 +97,7 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 |---|---|---|
 | `--tests DIR` | 無 | 測資資料夾，須至少有一個 `*.in` |
 | `--rules FILE` | 內建規則 | 整份取代內建規則 |
+| `--base PATH` | 無 | 共用程式碼，單一檔案或資料夾；見下方說明 |
 | `--out XLSX` | `report.xlsx` | 有給 `--json` 時，需明確指定才輸出 Excel |
 | `--json FILE` | 無 | JSON 摘要 |
 | `--jobs N` | CPU 數 | 平行的編譯與 lint 數；無法建立 PID namespace 時固定為 1 |
@@ -116,6 +118,15 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 正式開始前會先各編譯一個空白程式；失敗（工具鏈損壞、沒有可寫的暫存目錄）時直接停止，結束碼非零。`/tmp` 不是沙箱私有時，codesim 會把 `TMPDIR` 指到自己的工作目錄。
 
 暫存目錄：以 root 執行為 `/var/lib/codesim`，否則為 `~/.cache/codesim`。libclang 不在預設路徑時，用環境變數 `LIBCLANG_PATH` 指定目錄。
+
+### 共用程式碼
+
+`--base` 指定的程式碼從每份同語言的提交扣除（C 與 C++ 視為相同；Python 只扣 Python）：
+
+- **文字與 token 類指標**：與骨架逐行相同且順序未變的行，或連續 8 個以上拼寫相同的 token，不參與比對。改過名稱的骨架不會扣除；學生自己寫的迴圈即使結構與骨架相似也會保留。
+- **機器碼、AST、PDG**：扣掉骨架本身具有的特徵。骨架無法單獨編譯，或 libclang 無法完整解析時，這些指標對所有配對停用，並在執行訊息、「設定」工作表與 JSON 的 `base.note` 註明。需要學生補完的函式，請在骨架中保留可編譯的空殼。
+- 扣除後剩下不到 8 個 token 的提交，所屬配對的靜態分數為 0，配對備註會註明。
+- 行為分數、規則與 lint 仍以完整的提交計算。
 
 ## 5. 結果
 
@@ -155,6 +166,8 @@ sudo ./codesim submissions --tests tests --out report.xlsx
 | `submissions.<名稱>.rules.<ID>` | `status`、`count`、`hits`、`note` |
 | `submissions.<名稱>.error_violations`、`warning_violations` | 違反的規則數 |
 | `pairs[]` | `a`、`b`、`static`、`behaviour`、`overall`、`static_z`、`verdict`、`regions` |
+| `submissions.<名稱>.tokens`、`common_tokens` | token 總數，以及屬於共用程式碼的數量 |
+| `base` | 共用程式碼的語言、token 數、機器碼與 AST 是否可扣除（`asm`、`ast`）及說明 `note`；沒有 `--base` 時為 `null` |
 | `sandbox` | 本次實際啟用的防護（含 `pid_ns`、平行數 `jobs`、同時執行的受測程式數 `run_jobs`）與注意事項 |
 
 列出需要注意的配對（需安裝 `jq`）：

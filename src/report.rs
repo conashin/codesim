@@ -392,6 +392,16 @@ fn settings_sheet(wb: &mut Workbook, a: &Analysis) -> Result<()> {
                 + &yes(sb.mount_ns, "、mount；/tmp 等可寫目錄換成拋棄式 tmpfs，提交與測資目錄遮蔽", "")
                 + &yes(sb.pid_ns, "；每次編譯與執行各有獨立的 PID namespace 與 /proc", ""),
         ),
+        (
+            "共用程式碼",
+            a.base.as_ref().map_or_else(
+                || "未提供".into(),
+                |b| {
+                    let note = b.note.as_ref().map(|n| format!("；{n}")).unwrap_or_default();
+                    format!("比對前扣除 {} 個 token 的共用程式碼（{}）{note}", b.profile.toks.len(), b.lang.name())
+                },
+            ),
+        ),
         ("平行執行數", sb.jobs.to_string()),
         ("同時執行的受測程式數", sb.run_jobs.to_string()),
         ("降權", yes(sb.privdrop, "受測程式以 nobody 身分執行，追蹤檔放在其無法存取的目錄", "未降權")),
